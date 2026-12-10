@@ -10,7 +10,8 @@
 
 ## 演示
 
-- [观看或下载演示视频（MP4，约 61 MiB）](https://github.com/wudigaogao/esp32Intercom/releases/download/v1.43/esp32-intercom-demo.mp4)
+- **[在线播放演示视频](https://wudigaogao.github.io/esp32Intercom/)**
+- [下载演示视频（MP4，约 61 MiB）](https://github.com/wudigaogao/esp32Intercom/releases/download/v1.43/esp32-intercom-demo.mp4)
 - [查看 v1.43 Release](https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.43)
 
 ## 功能特点

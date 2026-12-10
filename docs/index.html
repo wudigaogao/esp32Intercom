@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="ESP32 局域网一对多 IP 对讲机实物与演示视频">
+  <title>ESP32 IP 对讲机 · 在线演示</title>
+  <style>
+    :root { color-scheme: light; --bg: #f4f6f8; --card: #fff; --text: #17202a; --muted: #667085; --accent: #0969da; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    main { width: min(100% - 32px, 1000px); margin: 40px auto; }
+    header { margin-bottom: 24px; }
+    h1 { margin: 0 0 10px; font-size: clamp(26px, 4vw, 38px); }
+    p { line-height: 1.7; }
+    .muted { color: var(--muted); }
+    .card { overflow: hidden; background: var(--card); border: 1px solid #e4e7ec; border-radius: 16px; box-shadow: 0 8px 30px rgb(16 24 40 / 8%); }
+    video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #111; }
+    .content { padding: 20px 22px; }
+    .links { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .button { display: inline-block; padding: 10px 16px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; }
+    .button.secondary { background: #eaf1fb; color: var(--accent); }
+    .button:hover { text-decoration: none; filter: brightness(.96); }
+    footer { margin-top: 22px; font-size: 14px; }
+    @media (max-width: 600px) { main { margin: 22px auto; } .content { padding: 16px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>ESP32 局域网 IP 对讲机</h1>
+      <p class="muted">一对多半双工语音通讯 · Arduino / UDP / I2S · 固件 v1.43</p>
+    </header>
+
+    <section class="card" aria-label="IP 对讲机演示视频">
+      <video controls preload="metadata" playsinline poster="images/intercom.jpg">
+        <source src="https://github.com/wudigaogao/esp32Intercom/releases/download/v1.43/esp32-intercom-demo.mp4" type="video/mp4">
+        当前浏览器不支持视频播放，请使用下方链接下载视频。
+      </video>
+      <div class="content">
+        <strong>IP 对讲机实物演示</strong>
+        <p class="muted">点击视频中的播放按钮即可观看。视频约 61 MiB，首次加载时间取决于网络速度。</p>
+        <div class="links">
+          <a class="button" href="https://github.com/wudigaogao/esp32Intercom">查看源码与使用说明</a>
+          <a class="button secondary" href="https://github.com/wudigaogao/esp32Intercom/releases/download/v1.43/esp32-intercom-demo.mp4">下载 MP4 视频</a>
+          <a class="button secondary" href="https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.43">查看 Release</a>
+        </div>
+      </div>
+    </section>
+
+    <footer class="muted">
+      基于 ESP32、ICS-43434 与 MAX98357 · 采用 <a href="https://github.com/wudigaogao/esp32Intercom/blob/main/LICENSE">MIT 许可证</a>
+    </footer>
+  </main>
+</body>
+</html>

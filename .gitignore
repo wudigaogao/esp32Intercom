@@ -3,3 +3,4 @@ build/
 .vscode/
 .trae/
 esp32Intercom.txt
+*.baiduyun.uploading.cfg
