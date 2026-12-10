@@ -1,0 +1,5 @@
+build/
+.uploads/
+.vscode/
+.trae/
+esp32Intercom.txt
