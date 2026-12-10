@@ -15,7 +15,7 @@
     p { line-height: 1.7; }
     .muted { color: var(--muted); }
     .card { overflow: hidden; background: var(--card); border: 1px solid #e4e7ec; border-radius: 16px; box-shadow: 0 8px 30px rgb(16 24 40 / 8%); }
-    video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #111; }
+    video { display: block; margin: 0 auto; max-width: 100%; max-height: 78vh; background: #111; }
     .content { padding: 20px 22px; }
     .links { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
     a { color: var(--accent); text-decoration: none; }
@@ -36,16 +36,16 @@
 
     <section class="card" aria-label="IP 对讲机演示视频">
       <video controls preload="metadata" playsinline poster="images/intercom.jpg">
-        <source src="https://github.com/wudigaogao/esp32Intercom/releases/download/v1.43/esp32-intercom-demo.mp4" type="video/mp4">
+        <source src="https://github.com/wudigaogao/esp32Intercom/releases/download/v1.19/esp32-intercom-demo.mp4" type="video/mp4">
         当前浏览器不支持视频播放，请使用下方链接下载视频。
       </video>
       <div class="content">
         <strong>IP 对讲机实物演示</strong>
-        <p class="muted">点击视频中的播放按钮即可观看。视频约 61 MiB，首次加载时间取决于网络速度。</p>
+        <p class="muted">点击视频中的播放按钮即可观看，手机竖屏录制。首次加载时间取决于网络速度。</p>
         <div class="links">
           <a class="button" href="https://github.com/wudigaogao/esp32Intercom">查看源码与使用说明</a>
-          <a class="button secondary" href="https://github.com/wudigaogao/esp32Intercom/releases/download/v1.43/esp32-intercom-demo.mp4">下载 MP4 视频</a>
-          <a class="button secondary" href="https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.43">查看 Release</a>
+          <a class="button secondary" href="https://github.com/wudigaogao/esp32Intercom/releases/download/v1.19/esp32-intercom-demo.mp4">下载 MP4 视频</a>
+          <a class="button secondary" href="https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.19">查看 Release</a>
         </div>
       </div>
     </section>

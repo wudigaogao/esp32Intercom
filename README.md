@@ -2,7 +2,7 @@
 
 基于 ESP32、ICS-43434 数字麦克风和 MAX98357 功放制作的局域网半双工对讲机。一台按住讲话，同频道的其他设备可同时收听，无需互联网或专用服务器。
 
-当前固件版本：**v1.43**
+当前固件版本：**v1.19**
 
 开源许可证：**MIT**
 
@@ -11,8 +11,8 @@
 ## 演示
 
 - **[在线播放演示视频](https://wudigaogao.github.io/esp32Intercom/)**
-- [下载演示视频（MP4，约 61 MiB）](https://github.com/wudigaogao/esp32Intercom/releases/download/v1.43/esp32-intercom-demo.mp4)
-- [查看 v1.43 Release](https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.43)
+- [下载演示视频（MP4）](https://github.com/wudigaogao/esp32Intercom/releases/download/v1.19/esp32-intercom-demo.mp4)
+- [查看 v1.19 Release](https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.19)
 
 ## 功能特点
 

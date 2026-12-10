@@ -1,19 +1,6 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.43   （2026-12-10）修复半帧丢弃造成的持续杂音，改善断续
-
-  版本记录（每次修改都要同步改这里的版本号，编号连续累计）：
-
-    v1.43 收发两端都改为“累积到完整一帧再处理”，杜绝丢掉半帧后帧边界永久错位导致的持续杂音；
-          麦克风端加入约 100Hz 一阶高通，去掉直流偏置和低频嗡嗡声；抖动缓冲由 6 帧加到 8 帧减少断续
-    v1.42 广播只在上电时和“失去所有在线对端”时短暂发送（每 2 秒一次、约 20 秒），
-          用来告诉其他板“我来了/我还在”；其余时间心跳和语音全部单播
-    v1.41 广播可能持续的心跳触发路由器广播抑制，改为仅上电后 20 秒内发广播用于快速发现，
-          之后心跳和语音全部走单播；对端表为空时不再广播语音，交给单播扫描发现
-    v1.40 实测该路由器会周期性拦截广播帧（同一时刻广播收不到、单播能收到）。
-          改为从心跳/语音里学习对端 IP，建立对端表，语音只向已知对端单播；
-          对端表存入 Flash，重启后直接单播；没有在线对端时用单播扫描同网段自动发现，
-          广播只作为兜底，不再承担语音传输
+  当前版本：v1.19   （2026-12-10）串口状态拆成多行短行输出，对端信息移到独立行
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -52,7 +39,7 @@
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
 
-#define FW_VERSION "v1.43"
+#define FW_VERSION "v1.19"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -64,7 +51,6 @@
 // Arduino 会自动生成函数原型并插在文件靠前的位置，结构体若定义在后面会报“未声明”。
 #define MAX_PEERS     8
 #define PEER_HOLD_MS  30000    // 30 秒内收到过对端包，才继续向它单播（同时保留在表里）
-#define BOOT_BCAST_MS 20000    // 上电后只在这段时间内发广播用于快速发现，之后全程单播
 
 struct PeerEntry {
   IPAddress ip;
@@ -661,25 +647,22 @@ void netTask(void *arg)
       continue;
     }
 
-    // 心跳：平时只单播给已知对端（维持在线），这是常态，流量最小。
-    // 广播只用于“报到通知”：上电时一次，以及失去所有在线对端时再通知一次，都很短暂。
-    // 持续广播可能触发路由器的广播抑制，所以平时绝不能一直发。
-    static uint32_t bcastUntil = BOOT_BCAST_MS;   // 广播通知窗口截止时刻
-    static uint32_t lastReannounceMs = 0;
-    if (peerFreshCount() == 0 && millis() > bcastUntil && millis() - lastReannounceMs > 60000) {
-      lastReannounceMs = millis();
-      bcastUntil = millis() + BOOT_BCAST_MS;
-      Serial.println("长时间无在线对端，重新广播报到");
-    }
+    // 心跳：平时只单播给已知对端（维持在线），流量最小。
+    // 广播只在上电后发 2 次用于快速报到，之后全程单播。
+    // 广播次数一多就会触发路由器广播抑制，反而让所有板互相发现不了。
+    static uint8_t bootBcastLeft = 2;   // 上电后剩余的广播报到次数
 
     static uint32_t lastHello = 0;
     if (millis() - lastHello >= 2000) {
       lastHello = millis();
       HelloPacket hello = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
       bool sent = false;
-      if (millis() < bcastUntil && udp.beginPacket(AUDIO_BCAST, AUDIO_PORT)) {
+      if (bootBcastLeft > 0 && udp.beginPacket(AUDIO_BCAST, AUDIO_PORT)) {
         udp.write((uint8_t *)&hello, sizeof(hello));
-        if (udp.endPacket() != 0) sent = true;
+        if (udp.endPacket() != 0) {
+          sent = true;
+          bootBcastLeft--;
+        }
       }
       PeerEntry hl[MAX_PEERS];
       uint8_t helloPeers = peerSnapshot(hl, false);
@@ -697,21 +680,43 @@ void netTask(void *arg)
       }
     }
 
-    // 网段扫描发现：广播被路由器拦截时，靠单播逐个探测同网段地址，谁回应就记住谁。
-    // 只在“当前没有任何在线对端”时执行，每 60 秒一轮；每 100ms 发 4 个，约 6 秒扫完 254 个地址。
+    // 网段扫描发现：广播被路由器拦截时，靠单播逐个探测，谁回应就记住谁。
+    // 扫描范围 = 本机所在 /24 + 对端表里每个旧 IP 所在 /24。对方重启换了 IP 时通常仍在原网段，
+    // 只扫本机 /24 会永远找不到它，必须把这些网段也扫一遍。
+    // 只在“当前没有任何在线对端”时执行，每 30 秒一轮；每 100ms 发 4 个，一个 /24 约 6 秒扫完。
     static uint8_t  scanCursor = 0;
+    static uint8_t  scanNetIdx = 0;
+    static uint8_t  scanNetCount = 0;
+    static uint32_t scanNets[1 + MAX_PEERS];
     static uint32_t lastScanStepMs = 0;
     static uint32_t lastScanCycleMs = 0;
     if (millis() - lastScanStepMs >= 100) {
       lastScanStepMs = millis();
-      if (peerFreshCount() == 0 && (lastScanCycleMs == 0 || (millis() - lastScanCycleMs) > 60000)) {
-        if (scanCursor == 0) scanCursor = 1;
-        IPAddress self = WiFi.localIP();
+      if (peerFreshCount() == 0 && (lastScanCycleMs == 0 || (millis() - lastScanCycleMs) > 30000)) {
+        if (scanCursor == 0 && scanNetIdx == 0) {
+          // 新一轮开始：收集要扫的 /24，去重
+          uint32_t selfAddr = ipToU32(WiFi.localIP());
+          scanNetCount = 0;
+          scanNets[scanNetCount++] = selfAddr & 0xFFFFFF00UL;
+          PeerEntry sp[MAX_PEERS];
+          uint8_t sn = peerSnapshot(sp, false);
+          for (uint8_t i = 0; i < sn && scanNetCount < (uint8_t)(1 + MAX_PEERS); i++) {
+            uint32_t net = ipToU32(sp[i].ip) & 0xFFFFFF00UL;
+            if (net == 0) continue;
+            bool dup = false;
+            for (uint8_t j = 0; j < scanNetCount; j++) {
+              if (scanNets[j] == net) { dup = true; break; }
+            }
+            if (!dup) scanNets[scanNetCount++] = net;
+          }
+          scanCursor = 1;
+        }
+        uint32_t selfAddr = ipToU32(WiFi.localIP());
+        uint32_t base = (scanNetIdx < scanNetCount) ? scanNets[scanNetIdx] : (selfAddr & 0xFFFFFF00UL);
         for (int k = 0; k < 4 && scanCursor <= 254; k++, scanCursor++) {
-          IPAddress dst = self;
-          dst[3] = scanCursor;
-          if (dst == self) continue;
-          if (udp.beginPacket(dst, AUDIO_PORT)) {
+          uint32_t addr = base | (uint32_t)scanCursor;
+          if (addr == selfAddr) continue;
+          if (udp.beginPacket(IPAddress(addr), AUDIO_PORT)) {
             HelloPacket probe = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
             udp.write((uint8_t *)&probe, sizeof(probe));
             udp.endPacket();
@@ -719,7 +724,11 @@ void netTask(void *arg)
         }
         if (scanCursor > 254) {
           scanCursor = 0;
-          lastScanCycleMs = millis();
+          scanNetIdx++;
+          if (scanNetIdx >= scanNetCount) {
+            scanNetIdx = 0;
+            lastScanCycleMs = millis();
+          }
         }
       }
     }
@@ -1750,12 +1759,11 @@ void loop()
   if (millis() - lastStat >= 5000) {
     uint32_t rxNow = rxPktCount, txNow = txPktCount;
     uint32_t peerAgo = g_peerSeenMs ? (millis() - g_peerSeenMs) / 1000 : 999;
-    Serial.printf("状态：ch=%u id=%04X wifi=%d link=%d rssi=%d net=%d ptt=%d 收5s=%u 发5s=%u 发失败=%u 重建=%u 丢=%u 缓冲丢=%u/%u 对方=%us前 说=%04X\n",
-                  channel, (unsigned)myId, (int)WiFi.status(), wifiLinkVerified ? 1 : 0, (int)WiFi.RSSI(), netReady ? 1 : 0,
+    Serial.printf("状态：ch=%u id=%04X wifi=%d rssi=%d ptt=%d 收=%u 发=%u 失败=%u 重建=%u 丢=%u 缓冲=%u/%u\r\n",
+                  channel, (unsigned)myId, (int)WiFi.status(), (int)WiFi.RSSI(),
                   pttActive ? 1 : 0, rxNow - lastRxCount, txNow - lastTxCount,
                   (unsigned)txFailCount, (unsigned)udpRebuildCount, (unsigned)rxGapCount,
-                  (unsigned)txDropCount, (unsigned)rxDropCount, (unsigned)peerAgo,
-                  (unsigned)lastSpeakerId);
+                  (unsigned)txDropCount, (unsigned)rxDropCount);
     {
       PeerEntry pl[MAX_PEERS];
       uint8_t pn = peerSnapshot(pl, false);
@@ -1763,7 +1771,15 @@ void loop()
       for (uint8_t i = 0; i < pn; i++) {
         if (pl[i].lastSeenMs && (millis() - pl[i].lastSeenMs) <= PEER_HOLD_MS) fresh++;
       }
-      Serial.printf("对端表：共 %u 个，在线 %u 个\n", (unsigned)pn, (unsigned)fresh);
+      Serial.printf("对端：共 %u 个，在线 %u 个，最近 %us 前，说话方 %04X\r\n",
+                    (unsigned)pn, (unsigned)fresh, (unsigned)peerAgo, (unsigned)lastSpeakerId);
+      Serial.printf("本机：%s/%s\r\n",
+                    WiFi.localIP().toString().c_str(), WiFi.subnetMask().toString().c_str());
+      for (uint8_t i = 0; i < pn; i++) {
+        Serial.printf("  #%u %04X %s 无包%lus\r\n", (unsigned)(i + 1), (unsigned)pl[i].id,
+                      pl[i].ip.toString().c_str(),
+                      pl[i].lastSeenMs ? (unsigned long)((millis() - pl[i].lastSeenMs) / 1000) : 999ul);
+      }
     }
     if (peersDirty) {
       peersDirty = false;
