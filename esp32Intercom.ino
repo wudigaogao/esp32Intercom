@@ -1,6 +1,6 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.19   （2026-12-10）串口状态拆成多行短行输出，对端信息移到独立行
+  当前版本：v1.23   （2026-12-11）上电最多扫描 2 轮后停止，改由新上线的板子主动发现
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -39,7 +39,7 @@
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
 
-#define FW_VERSION "v1.19"
+#define FW_VERSION "v1.23"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -91,8 +91,6 @@ struct PeerEntry {
 #define AUDIO_VERSION       2        // v2.2 起：包内带频道号 + 发送方 ID（一对多）
 #define AUDIO_QUEUE_FRAMES  8        // 抖动缓冲：8 帧 = 160ms，抗网络抖动（容量不影响常态延时）
 #define AUDIO_PLAY_GAIN     1        // 播放增益倍数：音量已在麦克风端 >>11 放大，这里保持 1
-
-static const IPAddress AUDIO_BCAST(255, 255, 255, 255);
 
 // 轻量 Ping 网关（只发不收），触发 ARP 请求刷新路由器 ARP 表
 void arpRefresh() {
@@ -638,8 +636,11 @@ void netTask(void *arg)
 
     // 自愈同时覆盖“收不到”和“发不出”：只重建 UDP，绝不断开 WiFi。
     // ESP32 在断线重连等情况下会出现“能发不能收”的 socket 卡死，重建后即可恢复。
+    // 表里一个对端都没有（单板运行/刚上电）时没有可修复的对象，既不重建 UDP 也不计发送失败。
+    PeerEntry known[MAX_PEERS];
+    uint8_t knownCount = peerSnapshot(known, false);
     uint32_t peerRef = g_peerSeenMs;   // 0 表示开机后从未收到过
-    bool rxTimeout = millis() - peerRef > 30000;
+    bool rxTimeout = knownCount > 0 && (millis() - peerRef > 30000);
     if ((rxTimeout || txFailStreak >= 3) && millis() - lastHealMs > 30000) {
       lastHealMs = millis();
       rebuildUdpChannel(rxTimeout ? "30 秒未收到其他板任何包" : "UDP 连续 3 次发送失败");
@@ -647,52 +648,51 @@ void netTask(void *arg)
       continue;
     }
 
-    // 心跳：平时只单播给已知对端（维持在线），流量最小。
-    // 广播只在上电后发 2 次用于快速报到，之后全程单播。
-    // 广播次数一多就会触发路由器广播抑制，反而让所有板互相发现不了。
-    static uint8_t bootBcastLeft = 2;   // 上电后剩余的广播报到次数
+    // 心跳：只单播给已知对端（维持在线），全程不发任何广播。
+    // 很多路由器会抑制广播，上电广播反而让各板互相发现不了，所以发现完全交给单播扫描。
+    static uint32_t lastScanCycleMs = 0;   // 提前声明：发送连续失败时用它立即触发一轮扫描
+    static uint8_t  scanRoundsLeft = 2;    // 上电后剩余的自动扫描轮数，扫完就停，不再周期性扫描
 
     static uint32_t lastHello = 0;
     if (millis() - lastHello >= 2000) {
       lastHello = millis();
       HelloPacket hello = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
       bool sent = false;
-      if (bootBcastLeft > 0 && udp.beginPacket(AUDIO_BCAST, AUDIO_PORT)) {
-        udp.write((uint8_t *)&hello, sizeof(hello));
-        if (udp.endPacket() != 0) {
-          sent = true;
-          bootBcastLeft--;
-        }
-      }
-      PeerEntry hl[MAX_PEERS];
-      uint8_t helloPeers = peerSnapshot(hl, false);
-      for (uint8_t i = 0; i < helloPeers; i++) {
-        if (udp.beginPacket(hl[i].ip, AUDIO_PORT)) {
+      for (uint8_t i = 0; i < knownCount; i++) {
+        if (udp.beginPacket(known[i].ip, AUDIO_PORT)) {
           udp.write((uint8_t *)&hello, sizeof(hello));
           if (udp.endPacket() != 0) sent = true;
         }
       }
-      if (sent) {
+      if (knownCount == 0) {
+        // 没有对端可发属于正常状态（单独一块板），不算发送失败，也就不会触发扫描
+        txFailStreak = 0;
+      } else if (sent) {
         txFailStreak = 0;
       } else {
         txFailCount++;
         if (txFailStreak < 255) txFailStreak++;
+        // 只在刚跨过阈值时触发一次，否则每 2 秒都会把扫描周期清零，导致不停地扫描
+        if (txFailStreak == 3) { scanRoundsLeft = 2; lastScanCycleMs = 0; }
       }
     }
 
     // 网段扫描发现：广播被路由器拦截时，靠单播逐个探测，谁回应就记住谁。
     // 扫描范围 = 本机所在 /24 + 对端表里每个旧 IP 所在 /24。对方重启换了 IP 时通常仍在原网段，
     // 只扫本机 /24 会永远找不到它，必须把这些网段也扫一遍。
-    // 只在“当前没有任何在线对端”时执行，每 30 秒一轮；每 100ms 发 4 个，一个 /24 约 6 秒扫完。
+    // 只在“当前没有任何在线对端”时执行；上电后最多扫 2 轮（间隔 30 秒），扫完就停。
+    // 之后新板子上电时由它自己扫描发现老板子，老板子收到心跳自然就认识它，不需要老板一直扫。
+    // 每 100ms 发 4 个，一个 /24 约 6 秒扫完。
+    // 连续发送失败 3 次会重新给 2 轮扫描机会（见上面心跳发送失败分支）。
     static uint8_t  scanCursor = 0;
     static uint8_t  scanNetIdx = 0;
     static uint8_t  scanNetCount = 0;
     static uint32_t scanNets[1 + MAX_PEERS];
     static uint32_t lastScanStepMs = 0;
-    static uint32_t lastScanCycleMs = 0;
     if (millis() - lastScanStepMs >= 100) {
       lastScanStepMs = millis();
-      if (peerFreshCount() == 0 && (lastScanCycleMs == 0 || (millis() - lastScanCycleMs) > 30000)) {
+      if (scanRoundsLeft > 0 && peerFreshCount() == 0 &&
+          (lastScanCycleMs == 0 || (millis() - lastScanCycleMs) > 30000)) {
         if (scanCursor == 0 && scanNetIdx == 0) {
           // 新一轮开始：收集要扫的 /24，去重
           uint32_t selfAddr = ipToU32(WiFi.localIP());
@@ -728,6 +728,7 @@ void netTask(void *arg)
           if (scanNetIdx >= scanNetCount) {
             scanNetIdx = 0;
             lastScanCycleMs = millis();
+            if (scanRoundsLeft > 0) scanRoundsLeft--;   // 轮数用完就不再主动扫描
           }
         }
       }
@@ -946,8 +947,18 @@ input:focus,select:focus{outline:none;border-color:var(--c-primary-900);box-shad
       <div class="scan-list" id="scanList"><div class="scan-empty">点击上方按钮扫描，点击列表项可自动填入</div></div>
     </div>
     <div class="field">
-      <label class="field-lb">对讲频道<span class="tip">1~9；同一频道的板才能互通，不同频道互不干扰</span></label>
-      <input type="number" id="chInput" min="1" max="9" value="1">
+      <label class="field-lb">对讲频道<span class="tip">对讲频道1-9可选，同一个频道下最多6个板子可以互通</span></label>
+      <select id="chInput">
+        <option value="1">频道 1</option>
+        <option value="2">频道 2</option>
+        <option value="3">频道 3</option>
+        <option value="4">频道 4</option>
+        <option value="5">频道 5</option>
+        <option value="6">频道 6</option>
+        <option value="7">频道 7</option>
+        <option value="8">频道 8</option>
+        <option value="9">频道 9</option>
+      </select>
     </div>
     <div class="field">
       <label class="field-lb">本机编号<span class="tip">首次开机随机生成并保存，用来区分是哪块板在说话</span></label>
