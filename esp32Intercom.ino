@@ -1,6 +1,6 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.23   （2026-12-11）上电最多扫描 2 轮后停止，改由新上线的板子主动发现
+  当前版本：v1.28   （2026-12-11）广播报到改为每 15 秒一轮共 4 轮，解决开机时两边错过第一轮导致长时间不通
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -39,7 +39,7 @@
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
 
-#define FW_VERSION "v1.23"
+#define FW_VERSION "v1.28"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -228,9 +228,9 @@ static IPAddress u32ToIp(uint32_t v)
 }
 
 // 记录/刷新一个对端。只在 netTask 里调用，网页读取时用同一把锁。
-static void peerTouch(const IPAddress &ip, uint16_t id)
+static bool peerTouch(const IPAddress &ip, uint16_t id)
 {
-  if (id == 0 || id == myId || ipToU32(ip) == 0) return;
+  if (id == 0 || id == myId || ipToU32(ip) == 0) return false;
   bool isNew = false;
   portENTER_CRITICAL(&peerMux);
   int slot = -1, freeSlot = -1, oldest = 0;
@@ -252,6 +252,7 @@ static void peerTouch(const IPAddress &ip, uint16_t id)
     peersDirty = true;
     Serial.printf("发现对端 %04X，IP=%s\n", (unsigned)id, ip.toString().c_str());
   }
+  return isNew;
 }
 
 // 拷贝对端快照；onlyFresh=true 时只返回最近 30 秒有包的对端（用来发语音）
@@ -651,7 +652,7 @@ void netTask(void *arg)
     // 心跳：只单播给已知对端（维持在线），全程不发任何广播。
     // 很多路由器会抑制广播，上电广播反而让各板互相发现不了，所以发现完全交给单播扫描。
     static uint32_t lastScanCycleMs = 0;   // 提前声明：发送连续失败时用它立即触发一轮扫描
-    static uint8_t  scanRoundsLeft = 2;    // 上电后剩余的自动扫描轮数，扫完就停，不再周期性扫描
+    static uint8_t  scanRoundsLeft = 4;    // 上电后剩余的广播报到轮数（每 15 秒一轮，最多 4 轮覆盖 1 分钟）
 
     static uint32_t lastHello = 0;
     if (millis() - lastHello >= 2000) {
@@ -673,65 +674,31 @@ void netTask(void *arg)
         txFailCount++;
         if (txFailStreak < 255) txFailStreak++;
         // 只在刚跨过阈值时触发一次，否则每 2 秒都会把扫描周期清零，导致不停地扫描
-        if (txFailStreak == 3) { scanRoundsLeft = 2; lastScanCycleMs = 0; }
+        if (txFailStreak == 3) { scanRoundsLeft = 4; lastScanCycleMs = 0; }
       }
     }
 
-    // 网段扫描发现：广播被路由器拦截时，靠单播逐个探测，谁回应就记住谁。
-    // 扫描范围 = 本机所在 /24 + 对端表里每个旧 IP 所在 /24。对方重启换了 IP 时通常仍在原网段，
-    // 只扫本机 /24 会永远找不到它，必须把这些网段也扫一遍。
-    // 只在“当前没有任何在线对端”时执行；上电后最多扫 2 轮（间隔 30 秒），扫完就停。
-    // 之后新板子上电时由它自己扫描发现老板子，老板子收到心跳自然就认识它，不需要老板一直扫。
-    // 每 100ms 发 4 个，一个 /24 约 6 秒扫完。
-    // 连续发送失败 3 次会重新给 2 轮扫描机会（见上面心跳发送失败分支）。
-    static uint8_t  scanCursor = 0;
-    static uint8_t  scanNetIdx = 0;
-    static uint8_t  scanNetCount = 0;
-    static uint32_t scanNets[1 + MAX_PEERS];
-    static uint32_t lastScanStepMs = 0;
-    if (millis() - lastScanStepMs >= 100) {
-      lastScanStepMs = millis();
-      if (scanRoundsLeft > 0 && peerFreshCount() == 0 &&
-          (lastScanCycleMs == 0 || (millis() - lastScanCycleMs) > 30000)) {
-        if (scanCursor == 0 && scanNetIdx == 0) {
-          // 新一轮开始：收集要扫的 /24，去重
-          uint32_t selfAddr = ipToU32(WiFi.localIP());
-          scanNetCount = 0;
-          scanNets[scanNetCount++] = selfAddr & 0xFFFFFF00UL;
-          PeerEntry sp[MAX_PEERS];
-          uint8_t sn = peerSnapshot(sp, false);
-          for (uint8_t i = 0; i < sn && scanNetCount < (uint8_t)(1 + MAX_PEERS); i++) {
-            uint32_t net = ipToU32(sp[i].ip) & 0xFFFFFF00UL;
-            if (net == 0) continue;
-            bool dup = false;
-            for (uint8_t j = 0; j < scanNetCount; j++) {
-              if (scanNets[j] == net) { dup = true; break; }
-            }
-            if (!dup) scanNets[scanNetCount++] = net;
-          }
-          scanCursor = 1;
+    // 上电广播报到：广播不需要 ARP，最容易发现同网段的其它板子。
+    // 最多 2 轮：每轮连发 3 个本网段定向广播心跳（x.x.x.255）；
+    // 一旦出现"在线对端"立即停止广播，之后只发单播心跳。
+    // 认不到对端时 30 秒后再补发一轮（保底），两轮用完就彻底不再广播。
+    if (scanRoundsLeft > 0 && peerFreshCount() == 0 &&
+        (lastScanCycleMs == 0 || (millis() - lastScanCycleMs) > 15000)) {
+      uint32_t sb = (ipToU32(WiFi.localIP()) & 0xFFFFFF00UL) | 0xFFUL;
+      IPAddress bcIp((uint8_t)(sb >> 24), (uint8_t)(sb >> 16), (uint8_t)(sb >> 8), (uint8_t)(sb));
+      uint8_t okCount = 0;
+      for (uint8_t i = 0; i < 3; i++) {
+        if (udp.beginPacket(bcIp, AUDIO_PORT)) {
+          HelloPacket bp = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
+          udp.write((uint8_t *)&bp, sizeof(bp));
+          if (udp.endPacket() != 0) okCount++;
         }
-        uint32_t selfAddr = ipToU32(WiFi.localIP());
-        uint32_t base = (scanNetIdx < scanNetCount) ? scanNets[scanNetIdx] : (selfAddr & 0xFFFFFF00UL);
-        for (int k = 0; k < 4 && scanCursor <= 254; k++, scanCursor++) {
-          uint32_t addr = base | (uint32_t)scanCursor;
-          if (addr == selfAddr) continue;
-          if (udp.beginPacket(IPAddress(addr), AUDIO_PORT)) {
-            HelloPacket probe = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
-            udp.write((uint8_t *)&probe, sizeof(probe));
-            udp.endPacket();
-          }
-        }
-        if (scanCursor > 254) {
-          scanCursor = 0;
-          scanNetIdx++;
-          if (scanNetIdx >= scanNetCount) {
-            scanNetIdx = 0;
-            lastScanCycleMs = millis();
-            if (scanRoundsLeft > 0) scanRoundsLeft--;   // 轮数用完就不再主动扫描
-          }
-        }
+        delay(50);
       }
+      lastScanCycleMs = millis();
+      if (scanRoundsLeft > 0) scanRoundsLeft--;
+      Serial.printf("广播报到：发出 %u/3，目标 %s，剩余轮数 %u\n",
+                    (unsigned)okCount, bcIp.toString().c_str(), (unsigned)scanRoundsLeft);
     }
 
     // 收：按包长区分心跳包（6 字节）和音频包（648 字节）；按频道过滤，并丢弃自己发的包
@@ -835,7 +802,15 @@ void netTask(void *arg)
                      hello.channel == channel &&
                      hello.srcId != myId) {
             g_peerSeenMs = millis();
-            peerTouch(udp.remoteIP(), hello.srcId);
+            // 新对端：立刻回一条心跳，让对方马上知道本机，不用等 2 秒周期
+            if (peerTouch(udp.remoteIP(), hello.srcId)) {
+              IPAddress rip = udp.remoteIP();
+              if (udp.beginPacket(rip, AUDIO_PORT)) {
+                HelloPacket reply = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
+                udp.write((uint8_t *)&reply, sizeof(reply));
+                udp.endPacket();
+              }
+            }
           }
         }
       } else {
