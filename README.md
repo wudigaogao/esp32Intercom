@@ -2,7 +2,7 @@
 
 基于 ESP32、ICS-43434 数字麦克风和 MAX98357 功放制作的局域网半双工对讲机。一台按住讲话，同频道的其他设备可同时收听，无需互联网或专用服务器。
 
-当前固件版本：**v1.23**
+当前固件版本：**v1.28**
 
 开源许可证：**MIT**
 
@@ -13,8 +13,8 @@
 ## 演示
 
 - **[在线播放演示视频](https://wudigaogao.github.io/esp32Intercom/)**
-- [下载演示视频（MP4）](https://github.com/wudigaogao/esp32Intercom/releases/download/v1.23/esp32-intercom-demo.mp4)
-- [查看 v1.23 Release](https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.23)
+- [下载演示视频（MP4）](https://github.com/wudigaogao/esp32Intercom/releases/download/v1.28/esp32-intercom-demo.mp4)
+- [查看 v1.28 Release](https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.28)
 
 ## 功能特点
 
@@ -22,8 +22,8 @@
 - 16 kHz、16 bit、单声道 PCM，每个 UDP 音频包为 20 ms。
 - 支持 1～9 频道，只有相同频道的设备才能互通，同一频道建议不超过 6 块板。
 - 自动生成并保存本机 ID，用于区分讲话设备和过滤自身回声。
-- 自动发现对端并保存到 Flash；全程只用单播，不使用广播，避免被路由器广播抑制。
-- 上电最多扫描 2 轮，扫完即停；失联后靠单播扫描自动恢复。
+- 自动发现对端并保存到 Flash；对端发现使用本网段定向广播报到（每 15 秒一轮，最多 4 轮，发现对端即停），语音通讯全程单播。
+- 上电广播报到最多 4 轮、覆盖约 1 分钟；发送连续失败 3 次会重新触发广播报到。
 - 音频包带序号，支持去重和丢帧统计。
 - 录音与播放使用两个独立 I2S 控制器，并带接收抖动缓冲。
 - 内置 Web 配网页面，支持 WiFi 扫描、频道设置和连接重试配置。
@@ -104,7 +104,7 @@ esp32Intercom/
 
 ## 参与贡献
 
-欢迎通过 GitHub Issues 提交问题，或通过 Pull Request 提交改进。修改后请同时检查串口输出、配网、单播发现和多设备对讲功能。
+欢迎通过 GitHub Issues 提交问题，或通过 Pull Request 提交改进。修改后请同时检查串口输出、配网、广播报到发现和多设备对讲功能。
 
 ## 许可证
 
