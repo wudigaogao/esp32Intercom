@@ -1,6 +1,11 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.28   （2026-12-11）广播报到改为每 15 秒一轮共 4 轮，解决开机时两边错过第一轮导致长时间不通
+  当前版本：v1.29   （2026-12-12）新增"对端配置（备用）"网页：自动发现不了时可手动填写对端 IP，
+        手动对端写入 Flash、永不过期；广播报到改为不限轮数（在线对端齐全且无超时条目才停发）；
+        每 10 秒增加「手动对端仍无回复」「单播心跳目标」诊断打印；KEY1 长按 10 秒恢复出厂时连对端表一起清除
+        （改版本号时此处与下方 FW_VERSION 一起改）
+        v1.28：广播报到改为每 15 秒一轮共 4 轮，解决开机时两边错过第一轮导致长时间不通。
+        v1.27：对端以 ID 为主键更新，避免换 IP 后留下旧的幽灵条目。
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -19,7 +24,8 @@
     3. 配网页面沿用 esp32Relay16Gao 的配网控制台：WiFi 扫描、已存密码星号占位、
        空密码保留原值、保存并重启。本板未引出 IO0，改为长按 KEY1 五秒进配网。
     4. 按键：短按 KEY1 发送 6 秒（到点自动停，不用一直按）；长按 KEY1 五秒进配网；
-       长按 KEY1 十秒清除配网数据并重启；按住 KEY2 说话，松开立即停止。
+       长按 KEY1 十秒恢复出厂设置并重启（WiFi、频道、本机编号、对端表全部清除）；
+       按住 KEY2 说话，松开立即停止。
 
   编译：
     Arduino IDE -> 开发板 "ESP32 Dev Module"。
@@ -39,7 +45,7 @@
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
 
-#define FW_VERSION "v1.28"
+#define FW_VERSION "v1.29"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -57,6 +63,7 @@ struct PeerEntry {
   uint16_t  id;
   uint32_t  lastSeenMs;
   bool      used;
+  bool      manual;      // 网页手动添加的对端：永不过期，重启后仍保留
 };
 
 /* ========================= 引脚 ========================= */
@@ -137,14 +144,23 @@ WebServer webServer(80);
 DNSServer dnsServer;
 WiFiUDP udp;
 
+// 显式前向声明：本文件后面有几段很长的网页 HTML 原始字符串，
+// Arduino 的自动函数原型生成会在那里提前中断，导致后面定义的函数找不到声明。
+void ledBlinkSlow();
+
 String cfgSSID;
 String cfgPWD;
 uint8_t cfgWifiRetry = 3;
 uint8_t  channel = 1;      // 对讲频道 1~99，同频道互通
 uint16_t myId = 0;         // 本机唯一 ID（首次开机随机生成并存入 Flash），无需人工设置
 
+uint32_t lastStaIp = 0;    // 最近一次连上路由器拿到的 IP（配网/断网时页面仍可显示）
+
 bool isAPMode = false;
 String apSSID;
+
+// 诊断：手动添加的对端一共发出过多少个单播心跳（没有回过任何包时才需要关注）
+uint32_t manualHelloSent = 0;
 
 bool triggerSTA = false;
 uint32_t staDelayTimer = 0;
@@ -234,10 +250,16 @@ static bool peerTouch(const IPAddress &ip, uint16_t id)
   bool isNew = false;
   portENTER_CRITICAL(&peerMux);
   int slot = -1, freeSlot = -1, oldest = 0;
+  // 以 ID 为主键：ID 不变说明是同一台板子，IP 变了就更新这条，避免留下旧的 "--" 幽灵条目
   for (int i = 0; i < MAX_PEERS; i++) {
-    if (peers[i].used && peers[i].ip == ip) { slot = i; break; }
+    if (peers[i].used && peers[i].id == id) { slot = i; break; }
     if (!peers[i].used && freeSlot < 0) freeSlot = i;
     if (peers[i].used && peers[i].lastSeenMs < peers[oldest].lastSeenMs) oldest = i;
+  }
+  if (slot < 0) {
+    for (int i = 0; i < MAX_PEERS; i++) {
+      if (peers[i].used && peers[i].ip == ip) { slot = i; break; }
+    }
   }
   if (slot < 0) {
     isNew = true;
@@ -256,6 +278,7 @@ static bool peerTouch(const IPAddress &ip, uint16_t id)
 }
 
 // 拷贝对端快照；onlyFresh=true 时只返回最近 30 秒有包的对端（用来发语音）
+// 手动添加的对端不受 30 秒限制：用户明确指定了 IP，一直向它发单播
 static uint8_t peerSnapshot(PeerEntry *out, bool onlyFresh)
 {
   uint8_t n = 0;
@@ -263,7 +286,7 @@ static uint8_t peerSnapshot(PeerEntry *out, bool onlyFresh)
   portENTER_CRITICAL(&peerMux);
   for (int i = 0; i < MAX_PEERS && n < MAX_PEERS; i++) {
     if (!peers[i].used) continue;
-    if (onlyFresh && (now - peers[i].lastSeenMs) > PEER_HOLD_MS) continue;
+    if (onlyFresh && !peers[i].manual && (now - peers[i].lastSeenMs) > PEER_HOLD_MS) continue;
     out[n++] = peers[i];
   }
   portEXIT_CRITICAL(&peerMux);
@@ -283,6 +306,39 @@ static uint8_t peerFreshCount()
   return n;
 }
 
+// 表里有记住但已经超时（不在线）的对端 → 说明可能换了 IP，需要重新广播发现
+static bool peerHasStale()
+{
+  bool st = false;
+  uint32_t now = millis();
+  portENTER_CRITICAL(&peerMux);
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peers[i].used && (now - peers[i].lastSeenMs) > PEER_HOLD_MS) { st = true; break; }
+  }
+  portEXIT_CRITICAL(&peerMux);
+  return st;
+}
+
+// 清掉 5 分钟没有任何包的条目，避免旧 IP 的幽灵条目长期占着表位
+// 手动添加的对端不清：用户明确指定了 IP，哪怕暂时不在线也要一直保留
+static void peerExpire()
+{
+  static const uint32_t PEER_EXPIRE_MS = 5UL * 60UL * 1000UL;
+  bool changed = false;
+  uint32_t now = millis();
+  portENTER_CRITICAL(&peerMux);
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peers[i].used && !peers[i].manual && (now - peers[i].lastSeenMs) > PEER_EXPIRE_MS) {
+      peers[i].used = false;
+      peers[i].id = 0;
+      peers[i].lastSeenMs = 0;
+      changed = true;
+    }
+  }
+  portEXIT_CRITICAL(&peerMux);
+  if (changed) peersDirty = true;
+}
+
 void loadPeers()
 {
   Preferences p;
@@ -296,11 +352,14 @@ void loadPeers()
     uint32_t ip = p.getUInt(k, 0);
     sprintf(k, "id%u", (unsigned)i);
     uint16_t id = p.getUShort(k, 0);
+    sprintf(k, "m%u", (unsigned)i);
+    bool man = p.getBool(k, false);
     if (ip != 0) {
       peers[cnt].ip = u32ToIp(ip);
       peers[cnt].id = id;
       peers[cnt].lastSeenMs = 0;
       peers[cnt].used = true;
+      peers[cnt].manual = man;
       cnt++;
     }
   }
@@ -312,12 +371,14 @@ void savePeers()
 {
   uint32_t ips[MAX_PEERS];
   uint16_t ids[MAX_PEERS];
+  bool mans[MAX_PEERS];
   uint8_t n = 0;
   portENTER_CRITICAL(&peerMux);
   for (int i = 0; i < MAX_PEERS; i++) {
     if (!peers[i].used) continue;
     ips[n] = ipToU32(peers[i].ip);
     ids[n] = peers[i].id;
+    mans[n] = peers[i].manual;
     n++;
   }
   portEXIT_CRITICAL(&peerMux);
@@ -328,8 +389,142 @@ void savePeers()
     char k[10];
     sprintf(k, "ip%u", (unsigned)i); p.putUInt(k, ips[i]);
     sprintf(k, "id%u", (unsigned)i); p.putUShort(k, ids[i]);
+    sprintf(k, "m%u",  (unsigned)i); p.putBool(k, mans[i]);
   }
   p.end();
+}
+
+// 手动对端：只在"自动扫描发现不了对方"时使用（例如路由器拦广播、对端换了 IP）。
+// 写入 NVS 后重启仍保留；本板每 2 秒向它单播心跳，一收到它的心跳就会自动补齐编号。
+static const uint8_t MAX_MANUAL_PEERS = 4;
+
+// 校验用户填的对端 IP：格式、不能是本机、不能是 .0/.255、同网段（已联网时）
+static bool peerIpOk(const String &ipStr, IPAddress &ip, String &err)
+{
+  if (!ip.fromString(ipStr)) { err = "IP 格式不对，例如 192.168.1.23"; return false; }
+  IPAddress me = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP() : WiFi.softAPIP();
+  if (ip == me) { err = "不能填写本机 IP"; return false; }
+  if (ip[0] == 0 || ip[0] == 255 || ip[3] == 0 || ip[3] == 255) {
+    err = "这不是一个可用的设备 IP";
+    return false;
+  }
+  // 已联上网时要求同网段；配网热点模式下允许先填好（此时还不知道将来网段）
+  if (WiFi.status() == WL_CONNECTED &&
+      (ip[0] != me[0] || ip[1] != me[1] || ip[2] != me[2])) {
+    err = "必须和本机在同一网段（前三段要和 " + me.toString() + " 相同）";
+    return false;
+  }
+  return true;
+}
+
+static bool addManualPeer(const String &ipStr, String &err)
+{
+  IPAddress ip;
+  if (!peerIpOk(ipStr, ip, err)) return false;
+
+  int result = 0;   // 1=已自动发现、转为手动  2=已存在  3=新增  -1=数量到上限
+  portENTER_CRITICAL(&peerMux);
+  int slot = -1, freeSlot = -1, oldest = -1;
+  uint8_t manualCount = 0;
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peers[i].used && peers[i].ip == ip) { slot = i; break; }
+    if (!peers[i].used && freeSlot < 0) freeSlot = i;
+    if (peers[i].used && peers[i].manual) manualCount++;
+    if (peers[i].used && !peers[i].manual &&
+        (oldest < 0 || peers[i].lastSeenMs < peers[oldest].lastSeenMs)) oldest = i;
+  }
+  if (slot >= 0) {
+    result = peers[slot].manual ? 2 : 1;
+    peers[slot].manual = true;
+  } else if (manualCount >= MAX_MANUAL_PEERS) {
+    result = -1;
+  } else {
+    int s = (freeSlot >= 0) ? freeSlot : oldest;
+    if (s < 0) {
+      result = -1;
+    } else {
+      peers[s].ip = ip;
+      peers[s].id = 0;          // 还没收到它的心跳，编号未知
+      peers[s].lastSeenMs = 0;
+      peers[s].used = true;
+      peers[s].manual = true;
+      result = 3;
+    }
+  }
+  portEXIT_CRITICAL(&peerMux);
+
+  if (result == -1) { err = "手动对端最多 4 个"; return false; }
+  peersDirty = true;
+  savePeers();
+  Serial.printf("手动添加对端 IP=%s\n", ip.toString().c_str());
+  return true;
+}
+
+// 修改某一格的对端 IP：先删掉旧 IP 的条目，再把新 IP 加为手动对端
+static bool setPeerIp(const String &oldStr, const String &newStr, String &err)
+{
+  IPAddress newIp;
+  if (!peerIpOk(newStr, newIp, err)) return false;
+
+  IPAddress oldIp;
+  bool hasOld = oldStr.length() > 0 && oldIp.fromString(oldStr);
+  if (hasOld && oldIp == newIp) return true;   // 没改动
+
+  if (hasOld) {
+    portENTER_CRITICAL(&peerMux);
+    for (int i = 0; i < MAX_PEERS; i++) {
+      if (peers[i].used && peers[i].ip == oldIp) {
+        peers[i].used = false;
+        peers[i].id = 0;
+        peers[i].lastSeenMs = 0;
+        peers[i].manual = false;
+        break;
+      }
+    }
+    portEXIT_CRITICAL(&peerMux);
+    peersDirty = true;
+  }
+  return addManualPeer(newStr, err);
+}
+
+// 恢复出厂：对端表（含手动添加的 IP）全部清空，并写回 Flash
+static void clearAllPeers()
+{
+  portENTER_CRITICAL(&peerMux);
+  for (int i = 0; i < MAX_PEERS; i++) {
+    peers[i].used = false;
+    peers[i].id = 0;
+    peers[i].lastSeenMs = 0;
+    peers[i].manual = false;
+  }
+  portEXIT_CRITICAL(&peerMux);
+  peersDirty = true;
+  savePeers();
+}
+
+static bool removeManualPeer(const String &ipStr)
+{
+  IPAddress ip;
+  if (!ip.fromString(ipStr)) return false;
+  bool ok = false;
+  portENTER_CRITICAL(&peerMux);
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peers[i].used && peers[i].manual && peers[i].ip == ip) {
+      peers[i].used = false;
+      peers[i].id = 0;
+      peers[i].lastSeenMs = 0;
+      peers[i].manual = false;
+      ok = true;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&peerMux);
+  if (ok) {
+    peersDirty = true;
+    savePeers();
+    Serial.printf("删除手动对端 IP=%s\n", ip.toString().c_str());
+  }
+  return ok;
 }
 
 bool micOk = false;
@@ -622,6 +817,9 @@ void netTask(void *arg)
   uint32_t seq = 0;
   uint8_t txFailStreak = 0;
   uint32_t lastHealMs = 0;
+  uint32_t rxAnyCount = 0;   // 收到的 UDP 包总数（任何类型），用于诊断"到底有没有包到达"
+  uint16_t hbOk[MAX_PEERS]   = {0};   // 每个对端心跳发送成功次数（10 秒统计一次）
+  uint16_t hbFail[MAX_PEERS] = {0};   // 每个对端心跳发送失败次数
 
   for (;;) {
     // #region debug-point E:net-loop-start
@@ -652,7 +850,6 @@ void netTask(void *arg)
     // 心跳：只单播给已知对端（维持在线），全程不发任何广播。
     // 很多路由器会抑制广播，上电广播反而让各板互相发现不了，所以发现完全交给单播扫描。
     static uint32_t lastScanCycleMs = 0;   // 提前声明：发送连续失败时用它立即触发一轮扫描
-    static uint8_t  scanRoundsLeft = 4;    // 上电后剩余的广播报到轮数（每 15 秒一轮，最多 4 轮覆盖 1 分钟）
 
     static uint32_t lastHello = 0;
     if (millis() - lastHello >= 2000) {
@@ -660,9 +857,17 @@ void netTask(void *arg)
       HelloPacket hello = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
       bool sent = false;
       for (uint8_t i = 0; i < knownCount; i++) {
+        bool okOne = false;
         if (udp.beginPacket(known[i].ip, AUDIO_PORT)) {
           udp.write((uint8_t *)&hello, sizeof(hello));
-          if (udp.endPacket() != 0) sent = true;
+          okOne = (udp.endPacket() != 0);
+        }
+        if (okOne) {
+          sent = true;
+          if (hbOk[i] < 65535) hbOk[i]++;
+          if (known[i].id == 0) manualHelloSent++;   // 手动添加、还没收到过回复的对端
+        } else if (hbFail[i] < 65535) {
+          hbFail[i]++;
         }
       }
       if (knownCount == 0) {
@@ -674,15 +879,15 @@ void netTask(void *arg)
         txFailCount++;
         if (txFailStreak < 255) txFailStreak++;
         // 只在刚跨过阈值时触发一次，否则每 2 秒都会把扫描周期清零，导致不停地扫描
-        if (txFailStreak == 3) { scanRoundsLeft = 4; lastScanCycleMs = 0; }
+        if (txFailStreak == 3) { lastScanCycleMs = 0; }   // 立刻补发一轮广播报到
       }
     }
 
-    // 上电广播报到：广播不需要 ARP，最容易发现同网段的其它板子。
-    // 最多 2 轮：每轮连发 3 个本网段定向广播心跳（x.x.x.255）；
-    // 一旦出现"在线对端"立即停止广播，之后只发单播心跳。
-    // 认不到对端时 30 秒后再补发一轮（保底），两轮用完就彻底不再广播。
-    if (scanRoundsLeft > 0 && peerFreshCount() == 0 &&
+    // 广播报到：广播不需要 ARP，是换 IP / 重启后唯一可靠的重新发现手段。
+    // 条件：一个在线对端都没有，或表里有条目已经超时（可能在别的 IP 上）；
+    // 每轮连发 3 个本网段定向广播心跳（x.x.x.255），每 15 秒一轮，不限轮数；
+    // 全部对端恢复在线后自动停止，不会长期占用广播。
+    if ((peerFreshCount() == 0 || peerHasStale()) &&
         (lastScanCycleMs == 0 || (millis() - lastScanCycleMs) > 15000)) {
       uint32_t sb = (ipToU32(WiFi.localIP()) & 0xFFFFFF00UL) | 0xFFUL;
       IPAddress bcIp((uint8_t)(sb >> 24), (uint8_t)(sb >> 16), (uint8_t)(sb >> 8), (uint8_t)(sb));
@@ -696,14 +901,42 @@ void netTask(void *arg)
         delay(50);
       }
       lastScanCycleMs = millis();
-      if (scanRoundsLeft > 0) scanRoundsLeft--;
-      Serial.printf("广播报到：发出 %u/3，目标 %s，剩余轮数 %u\n",
-                    (unsigned)okCount, bcIp.toString().c_str(), (unsigned)scanRoundsLeft);
+      Serial.printf("广播报到：发出 %u/3，目标 %s，在线 %u\n",
+                    (unsigned)okCount, bcIp.toString().c_str(), (unsigned)peerFreshCount());
+    }
+
+    // 每 10 秒：清理 5 分钟没有任何包的幽灵对端，并打印网络摘要，便于定位"收不到"的原因
+    static uint32_t lastNetSummary = 0;
+    if (millis() - lastNetSummary > 10000) {
+      lastNetSummary = millis();
+      peerExpire();
+      Serial.printf("网络摘要：在线 %u/表内 %u，最近收包 %ld ms 前，累计收包 %u\n",
+                    (unsigned)peerFreshCount(), (unsigned)knownCount,
+                    g_peerSeenMs ? (long)(millis() - g_peerSeenMs) : -1L,
+                    (unsigned)rxAnyCount);
+      // 手动添加的对端一直带不出编号，就点名报一下：证明心跳发出去了，是对方没回
+      for (uint8_t i = 0; i < knownCount; i++) {
+        if (known[i].id == 0) {
+          Serial.printf("手动对端 %s 仍无回复：已发单播心跳 %u 个 → 请确认该 IP 就是另一块对讲机、双方频道相同(%u)、固件版本一致\n",
+                        known[i].ip.toString().c_str(), (unsigned)manualHelloSent, (unsigned)channel);
+        }
+      }
+      // 明确列出这 10 秒心跳到底发给了谁、成功几次、失败几次
+      Serial.print("单播心跳目标：");
+      for (uint8_t i = 0; i < knownCount; i++) {
+        Serial.printf("#%u %s@%s 成功%u/失败%u；", (unsigned)(i + 1),
+                      known[i].id ? "对端" : "手动", known[i].ip.toString().c_str(),
+                      (unsigned)hbOk[i], (unsigned)hbFail[i]);
+        hbOk[i] = 0;
+        hbFail[i] = 0;
+      }
+      Serial.println(knownCount ? "" : "无（表里没有对端）");
     }
 
     // 收：按包长区分心跳包（6 字节）和音频包（648 字节）；按频道过滤，并丢弃自己发的包
     int avail = udp.parsePacket();
     if (avail > 0) {
+      rxAnyCount++;
       // 诊断：只要有包到达就打印来源和长度（限速 2 次/秒）
       static uint32_t lastRxLog = 0;
       if (millis() - lastRxLog > 2000) {
@@ -916,7 +1149,7 @@ input:focus,select:focus{outline:none;border-color:var(--c-primary-900);box-shad
   <div class="card-bar"></div>
   <div class="card-bd">
     <h2>局域网IP对讲机配网</h2>
-    <div class="sub">短按 <b>KEY1</b>：连续发送 6 秒，到点自动停，再按一次重新计时；长按 <b>KEY1</b> 五秒：进入配网；长按 <b>KEY1</b> 十秒：清除配网数据并重启。<br>按住 <b>KEY2</b>：说话，松开立即停止。<br>LED状态：慢闪=配网/未联网，常亮=联网成功/待机，快闪=正在发送/正在接收。</div>
+    <div class="sub">短按 <b>KEY1</b>：连续发送 6 秒，到点自动停，再按一次重新计时；长按 <b>KEY1</b> 五秒：进入配网；长按 <b>KEY1</b> 十秒：恢复出厂设置并重启（WiFi、频道、本机编号、对端表全部清除）。<br>按住 <b>KEY2</b>：说话，松开立即停止。<br>LED状态：慢闪=配网/未联网，常亮=联网成功/待机，快闪=正在发送/正在接收。</div>
     <div class="scan-box">
       <button class="btn btn--sm" id="scanBtn" onclick="doScan()">扫描附近 WiFi</button>
       <div class="scan-list" id="scanList"><div class="scan-empty">点击上方按钮扫描，点击列表项可自动填入</div></div>
@@ -953,6 +1186,7 @@ input:focus,select:focus{outline:none;border-color:var(--c-primary-900);box-shad
     </div>
     <button class="btn btn--blue" id="saveBtn" disabled>保存并重启</button>
     <button class="btn btn--danger" id="exitBtn" style="margin-top:10px">退出配网模式</button>
+    <button class="btn btn--blue" id="peerBtn" style="margin-top:10px">对端配置（备用）</button>
     <div class="foot">Mtools.taobao.com</div>
   </div>
 </div>
@@ -1040,7 +1274,115 @@ saveBtn.onclick=()=>{
 document.getElementById('exitBtn').onclick=()=>{
   fetch('/exitap').then(()=>{alert('退出配网，尝试连接已保存 WiFi');});
 };
+document.getElementById('peerBtn').onclick=()=>{location.href='/peers';};
 loadCfg();
+</script>
+</body>
+</html>
+)HTML";
+
+/* ========================= 对端配置页（自动发现失败时的备用方案） ========================= */
+const char *htmlPeers = R"HTML(
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<title>对端配置 - 局域网IP对讲机</title>
+<style>
+:root{--c-bg:#F4F6FA;--c-panel:#FFFFFF;--c-line:#E3E7EE;--c-text-1:#18202F;--c-text-2:#5B6577;--c-text-3:#929CAD;--c-red:#B30008;--c-ok:#0F766E;--c-err:#BE123C;--r:14px}
+*{box-sizing:border-box;margin:0;padding:0;font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif}
+body{background:var(--c-bg);min-height:100vh;padding:18px 14px 40px;color:var(--c-text-2)}
+.card{max-width:460px;margin:0 auto;background:var(--c-panel);border:1px solid var(--c-line);border-radius:var(--r);overflow:hidden;box-shadow:0 2px 6px rgba(20,28,44,.04)}
+.bar{height:4px;background:linear-gradient(90deg,#B30008,#E01B1B)}
+.bd{padding:20px}
+h2{font-size:19px;color:var(--c-text-1);text-align:center;margin-bottom:4px}
+.sub{text-align:center;font-size:12px;color:var(--c-text-3);margin-bottom:14px}
+.row{display:flex;justify-content:space-between;align-items:center;font-size:13px;padding:9px 12px;border:1px solid var(--c-line);border-radius:8px;margin-bottom:8px;background:#fff}
+.row b{color:var(--c-text-1);font-variant-numeric:tabular-nums}
+.on{color:var(--c-ok);font-weight:600}
+.off{color:var(--c-text-3)}
+.hint{padding:11px 12px;border-radius:10px;background:#FDF2F2;border:1px solid #F6D5D5;font-size:12px;line-height:1.85;color:var(--c-text-2);margin-bottom:14px}
+.hint b{color:var(--c-red)}
+.sec{font-size:13px;font-weight:700;color:var(--c-text-1);margin:16px 0 8px}
+input{width:100%;height:38px;padding:0 12px;border:1px solid var(--c-line);border-radius:8px;font-size:14px;color:var(--c-text-1);background:#fff}
+input:focus{outline:none;border-color:var(--c-red);box-shadow:0 0 0 3px rgba(224,27,27,.14)}
+.btn{display:flex;align-items:center;justify-content:center;height:40px;width:100%;border:1px solid transparent;border-radius:7px;font-size:14px;font-weight:600;color:#fff;background:var(--c-red);cursor:pointer;margin-top:10px}
+.btn.blue{background:#4C8DF6}
+.del{background:none;border:none;color:var(--c-err);font-size:12px;cursor:pointer;padding:0 4px;margin-left:6px}
+.add{background:#fff;border:1px solid var(--c-line);border-radius:6px;color:#4C8DF6;font-size:12px;font-weight:600;padding:5px 12px;cursor:pointer}
+.add:hover{border-color:#4C8DF6}
+.empty{font-size:12px;color:var(--c-text-3);padding:6px 2px}
+.foot{text-align:center;margin-top:16px;color:var(--c-text-3);font-size:12px}
+</style>
+</head>
+<body>
+<div class="card"><div class="bar"></div><div class="bd">
+<h2>对端配置（备用）</h2>
+<div class="sub">同频道最多 6 台（含本机），下面 5 行就是其他 5 台的位置</div>
+<div class="hint">
+自动扫到的设备会自动占位，<b>添加成功的设备一目了然</b>。<br>
+只有某一格显示“未添加”、而对方确实在线（自动扫描通讯不了）时，才需要手动填它的 IP：<br>
+登录路由器管理页面 → 打开“设备列表 / 已连接设备” → 找到对端对讲机（名字通常是 ESP32-xxxx）→ 记下 IP。
+<b>建议在路由器里把它绑定为固定 IP</b>，否则对端重启换 IP 后还会失联。
+</div>
+<div class="row"><span>本机 IP</span><b id="myIp">-</b></div>
+<div class="row"><span>本机编号 / 频道</span><b id="myId">-</b></div>
+<div class="sec">同频道的其他设备</div>
+<div id="slotList"><div class="empty">读取中…</div></div>
+<button class="btn blue" onclick="location.href='/'">返回配网页面</button>
+<div class="foot">Mtools.taobao.com</div>
+</div></div>
+<script>
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const nameOf = x => (x.id && x.id !== '0000') ? x.id : '编号未知';
+const loadPeersPage = async () => {
+  try{
+    const d = await (await fetch('/peerdata')).json();
+    document.getElementById('myIp').textContent = d.ip || '-';
+    document.getElementById('myId').textContent = (d.id || '-') + ' / CH' + (d.ch || 1);
+    const ps = (d.peers || []).slice(0, 5);
+    let html = '';
+    for (let i = 0; i < 5; i++) {
+      const n = (i + 1) + '#';
+      if (i < ps.length) {
+        const x = ps[i];
+        html += '<div class="row"><span><b>' + n + '</b> ' + esc(nameOf(x)) + ' · ' + esc(x.ip) + '</span>' +
+                '<button class="add" data-ip="' + esc(x.ip) + '">修改</button></div>';
+      } else {
+        html += '<div class="row"><span><b>' + n + '</b> <span class="off">未添加</span></span>' +
+                '<button class="add">添加</button></div>';
+      }
+    }
+    document.getElementById('slotList').innerHTML = html;
+    document.querySelectorAll('.add').forEach(b => {
+      const ip = b.getAttribute('data-ip');
+      b.onclick = ip ? (() => doEdit(ip)) : (() => doAdd());
+    });
+  }catch(e){}
+};
+const doAdd = async () => {
+  let ip = prompt('输入对端对讲机的 IP\n（可在路由器设备列表里查到，建议在路由器里绑定为固定 IP）');
+  if (!ip) return;
+  ip = ip.trim();
+  if (!ip) return;
+  const r = await (await fetch('/peeradd?ip=' + encodeURIComponent(ip), {method:'POST'})).json();
+  if (!r.ok) { alert(r.msg || '添加失败'); return; }
+  loadPeersPage();
+};
+const doEdit = async oldIp => {
+  let ip = prompt('修改对端 IP（原来的 ' + oldIp + '）', oldIp);
+  if (ip === null) return;
+  ip = ip.trim();
+  if (!ip || ip === oldIp) return;
+  const r = await (await fetch('/peerset?old=' + encodeURIComponent(oldIp) + '&new=' + encodeURIComponent(ip),
+                              {method:'POST'})).json();
+  if (!r.ok) { alert(r.msg || '修改失败'); return; }
+  loadPeersPage();
+};
+loadPeersPage();
+setInterval(loadPeersPage, 3000);
 </script>
 </body>
 </html>
@@ -1075,6 +1417,7 @@ void loadConfig()
   }
   Serial.printf("配置：频道=%u 本机ID=%04X ssid=%s retry=%u\n",
                 channel, (unsigned)myId, cfgSSID.c_str(), cfgWifiRetry);
+  lastStaIp = prefs.getUInt("lastip", 0);
   loadPeers();   // 上次学到的对端 IP，重启后直接单播
 }
 
@@ -1203,6 +1546,84 @@ void handleScanResult()
   sendNoCache("application/json", out);
 }
 
+/* ---------------- 对端配置页 ---------------- */
+
+void handlePeersPage()
+{
+  sendNoCache("text/html", htmlPeers);
+}
+
+void handlePeerData()
+{
+  PeerEntry snap[MAX_PEERS];
+  uint8_t n = peerSnapshot(snap, false);
+  char idbuf[8];
+  snprintf(idbuf, sizeof(idbuf), "%04X", (unsigned)myId);
+
+  // 本机 IP：配网模式/未联网时显示上次联网拿到的 IP，从没配过网就提示等待联网
+  String myIpText;
+  if (WiFi.status() == WL_CONNECTED && ipToU32(WiFi.localIP()) != 0) {
+    myIpText = WiFi.localIP().toString();
+  } else if (lastStaIp != 0) {
+    myIpText = u32ToIp(lastStaIp).toString();
+  } else {
+    myIpText = "等待联网获取IP";
+  }
+
+  String peersJson = "";
+  uint8_t cnt = 0;
+  for (uint8_t i = 0; i < n && cnt < 5; i++) {
+    char pid[8];
+    snprintf(pid, sizeof(pid), "%04X", (unsigned)snap[i].id);
+    if (cnt++) peersJson += ",";
+    peersJson += "{\"ip\":\"" + snap[i].ip.toString() + "\",\"id\":\"" + pid + "\"}";
+  }
+
+  String out = "{\"ok\":true,\"ip\":\"" + myIpText + "\"";
+  out += ",\"id\":\"" + String(idbuf) + "\"";
+  out += ",\"ch\":" + String(channel);
+  out += ",\"peers\":[" + peersJson + "]}";
+  sendNoCache("application/json", out);
+}
+
+void handlePeerAdd()
+{
+  String ip = webServer.arg("ip");
+  ip.trim();
+  String err;
+  bool ok = addManualPeer(ip, err);
+  if (ok) {
+    webServer.send(200, "application/json", "{\"ok\":true}");
+  } else {
+    webServer.send(200, "application/json",
+                   "{\"ok\":false,\"msg\":\"" + jsonEscape(err) + "\"}");
+  }
+}
+
+void handlePeerDel()
+{
+  String ip = webServer.arg("ip");
+  ip.trim();
+  removeManualPeer(ip);
+  webServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handlePeerSet()
+{
+  String oldIp = webServer.arg("old");
+  String newIp = webServer.arg("new");
+  oldIp.trim();
+  newIp.trim();
+  String err;
+  bool ok = setPeerIp(oldIp, newIp, err);
+  if (ok) {
+    webServer.send(200, "application/json", "{\"ok\":true}");
+  } else {
+    webServer.send(200, "application/json",
+                   "{\"ok\":false,\"msg\":\"" + jsonEscape(err) + "\"}");
+  }
+}
+
 void handleNotFound()
 {
   if (isAPMode) {
@@ -1224,6 +1645,11 @@ void registerWebRoutes()
   webServer.on("/save", HTTP_POST, handleSave);
   webServer.on("/scan", handleScan);
   webServer.on("/scanresult", handleScanResult);
+  webServer.on("/peers", handlePeersPage);
+  webServer.on("/peerdata", handlePeerData);
+  webServer.on("/peeradd", HTTP_POST, handlePeerAdd);
+  webServer.on("/peerset", HTTP_POST, handlePeerSet);
+  webServer.on("/peerdel", HTTP_POST, handlePeerDel);
   webServer.onNotFound(handleNotFound);
 }
 
@@ -1344,6 +1770,9 @@ void onWifiConnected()
                 WiFi.SSID().c_str(), WiFi.BSSIDstr().c_str(), WiFi.macAddress().c_str(),
                 WiFi.gatewayIP().toString().c_str(), (int)WiFi.RSSI());
   arpRefresh();  // 主动发 Gratuitous ARP，告诉路由器我在这里，避免 ARP 表过期
+  // 记住这次拿到的 IP：配网模式（已断开路由器）时页面显示这个，而不是热点 192.168.4.1
+  lastStaIp = ipToU32(WiFi.localIP());
+  prefs.putUInt("lastip", lastStaIp);
   // 必须在真正连上之后设置：之前 setup 里那次会被 WiFi.mode()/begin() 重置，
   // 省电模式会让接收端按 DTIM 攒包，表现就是声音一阵一阵的
   WiFi.setSleep(false);
@@ -1578,16 +2007,17 @@ void updatePtt()
   if (k1Stable && !k1ConfigDone && !isAPMode && (now - k1PressAt) >= KEY1_CONFIG_HOLD_MS) {
     k1ConfigDone = true;
     g_k1TalkUntil = 0;
-    Serial.println("长按 KEY1 5 秒：进入配网（继续按住到 10 秒可清除配置）");
+    Serial.println("长按 KEY1 5 秒：进入配网（继续按住到 10 秒可恢复出厂设置）");
     startAP();
   }
 
-  // KEY1 长按 10 秒清除配网数据（WiFi/频道/重试次数），重启后自动进配网
+  // KEY1 长按 10 秒恢复出厂：清除 WiFi/频道/重试次数/本机编号 + 对端表（含手动添加的 IP）
   if (k1Stable && !k1ClearDone && (now - k1PressAt) >= KEY1_CLEAR_HOLD_MS) {
     k1ClearDone = true;
     pttActive = false;
     if (txStream) xStreamBufferReset(txStream);
-    Serial.println("长按 KEY1 10 秒，清除配网数据（重启后配网页的 WiFi 名称/密码会变空）");
+    Serial.println("长按 KEY1 10 秒：恢复出厂设置（WiFi、频道、本机编号、对端表全部清除）");
+    clearAllPeers();     // 先清对端表（含手动 IP），再清 intercom 命名空间
     prefs.clear();
     flashLedQuick();
     ESP.restart();
