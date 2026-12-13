@@ -1,11 +1,11 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.29   （2026-12-12）新增"对端配置（备用）"网页：自动发现不了时可手动填写对端 IP，
-        手动对端写入 Flash、永不过期；广播报到改为不限轮数（在线对端齐全且无超时条目才停发）；
-        每 10 秒增加「手动对端仍无回复」「单播心跳目标」诊断打印；KEY1 长按 10 秒恢复出厂时连对端表一起清除
+  当前版本：v1.30   （2026-12-14）上电不再自动周期广播：先靠对端表单播心跳互联，连上即不再广播；
+        满 60 秒仍无在线对端才兜底广播一次，最多 2 次（再隔 60 秒）。日常零广播，减少路由器干扰。
         （改版本号时此处与下方 FW_VERSION 一起改）
         v1.28：广播报到改为每 15 秒一轮共 4 轮，解决开机时两边错过第一轮导致长时间不通。
-        v1.27：对端以 ID 为主键更新，避免换 IP 后留下旧的幽灵条目。
+        v1.29：对端配置网页、手动对端持久化、诊断打印、KEY1 长按 10 秒清对端表。
+        v1.30：上电改为「先心跳、连上即停、60s 兜底×2」，不再周期广播。
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -45,7 +45,7 @@
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
 
-#define FW_VERSION "v1.29"
+#define FW_VERSION "v1.30"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -304,19 +304,6 @@ static uint8_t peerFreshCount()
   }
   portEXIT_CRITICAL(&peerMux);
   return n;
-}
-
-// 表里有记住但已经超时（不在线）的对端 → 说明可能换了 IP，需要重新广播发现
-static bool peerHasStale()
-{
-  bool st = false;
-  uint32_t now = millis();
-  portENTER_CRITICAL(&peerMux);
-  for (int i = 0; i < MAX_PEERS; i++) {
-    if (peers[i].used && (now - peers[i].lastSeenMs) > PEER_HOLD_MS) { st = true; break; }
-  }
-  portEXIT_CRITICAL(&peerMux);
-  return st;
 }
 
 // 清掉 5 分钟没有任何包的条目，避免旧 IP 的幽灵条目长期占着表位
@@ -809,6 +796,25 @@ void rebuildUdpChannel(const char *reason)
   }
 }
 
+// 发一轮「我来了」定向广播：本网段 x.x.x.255 连发 3 个心跳包。
+// 只在上电兜底重新发现时用；日常心跳不走广播。
+static void broadcastHello()
+{
+  uint32_t sb = (ipToU32(WiFi.localIP()) & 0xFFFFFF00UL) | 0xFFUL;
+  IPAddress bcIp((uint8_t)(sb >> 24), (uint8_t)(sb >> 16), (uint8_t)(sb >> 8), (uint8_t)(sb));
+  uint8_t okCount = 0;
+  for (uint8_t i = 0; i < 3; i++) {
+    if (udp.beginPacket(bcIp, AUDIO_PORT)) {
+      HelloPacket bp = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
+      udp.write((uint8_t *)&bp, sizeof(bp));
+      if (udp.endPacket() != 0) okCount++;
+    }
+    delay(50);
+  }
+  Serial.printf("广播报到：发出 %u/3，目标 %s，在线 %u\n",
+                (unsigned)okCount, bcIp.toString().c_str(), (unsigned)peerFreshCount());
+}
+
 // 网络：单任务独占一个 UDP socket，收包与发包不会互相踩内存。
 void netTask(void *arg)
 {
@@ -847,9 +853,8 @@ void netTask(void *arg)
       continue;
     }
 
-    // 心跳：只单播给已知对端（维持在线），全程不发任何广播。
-    // 很多路由器会抑制广播，上电广播反而让各板互相发现不了，所以发现完全交给单播扫描。
-    static uint32_t lastScanCycleMs = 0;   // 提前声明：发送连续失败时用它立即触发一轮扫描
+    // 心跳：只单播给已知对端（维持在线）。日常通讯不依赖广播——很多路由器会抑制/丢弃广播，
+    // 靠广播发现对端时灵时不灵。广播只在上电兜底时由 broadcastHello() 发出（见下方）。
 
     static uint32_t lastHello = 0;
     if (millis() - lastHello >= 2000) {
@@ -878,31 +883,24 @@ void netTask(void *arg)
       } else {
         txFailCount++;
         if (txFailStreak < 255) txFailStreak++;
-        // 只在刚跨过阈值时触发一次，否则每 2 秒都会把扫描周期清零，导致不停地扫描
-        if (txFailStreak == 3) { lastScanCycleMs = 0; }   // 立刻补发一轮广播报到
+        // 发送连续失败由前面的 rebuildUdpChannel() 自愈（重建 UDP socket），不再触发广播
       }
     }
 
-    // 广播报到：广播不需要 ARP，是换 IP / 重启后唯一可靠的重新发现手段。
-    // 条件：一个在线对端都没有，或表里有条目已经超时（可能在别的 IP 上）；
-    // 每轮连发 3 个本网段定向广播心跳（x.x.x.255），每 15 秒一轮，不限轮数；
-    // 全部对端恢复在线后自动停止，不会长期占用广播。
-    if ((peerFreshCount() == 0 || peerHasStale()) &&
-        (lastScanCycleMs == 0 || (millis() - lastScanCycleMs) > 15000)) {
-      uint32_t sb = (ipToU32(WiFi.localIP()) & 0xFFFFFF00UL) | 0xFFUL;
-      IPAddress bcIp((uint8_t)(sb >> 24), (uint8_t)(sb >> 16), (uint8_t)(sb >> 8), (uint8_t)(sb));
-      uint8_t okCount = 0;
-      for (uint8_t i = 0; i < 3; i++) {
-        if (udp.beginPacket(bcIp, AUDIO_PORT)) {
-          HelloPacket bp = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
-          udp.write((uint8_t *)&bp, sizeof(bp));
-          if (udp.endPacket() != 0) okCount++;
-        }
-        delay(50);
-      }
-      lastScanCycleMs = millis();
-      Serial.printf("广播报到：发出 %u/3，目标 %s，在线 %u\n",
-                    (unsigned)okCount, bcIp.toString().c_str(), (unsigned)peerFreshCount());
+    // 上电发现策略：先靠对端表单播心跳互联，全程不广播；一旦收到任何对端（有在线对端），
+    // 本次上电彻底不再广播。满 60 秒仍无在线对端才兜底广播一次，最多 2 次（再隔 60 秒），之后停手。
+    // 正常上电（对端 IP 没变）零广播；新设备/连不上的设备 1 分钟后自动广播「我来了」，被在线对端收包即记住。
+    static uint32_t helloStartMs = 0;     // 进入已连接心跳流程的时刻（兜底计时起点）
+    static uint8_t  bootBcastCount = 0;   // 已发兜底广播次数（最多 2）
+    static uint32_t lastBcastMs = 0;      // 上次兜底广播时刻
+    static bool     peerEverSeen = false; // 本次上电是否已单播互联成功
+    if (helloStartMs == 0) helloStartMs = millis();
+    if (peerFreshCount() > 0) peerEverSeen = true;
+    if (!peerEverSeen && bootBcastCount < 2 &&
+        (millis() - ((bootBcastCount == 0) ? helloStartMs : lastBcastMs) >= 60000)) {
+      broadcastHello();
+      bootBcastCount++;
+      lastBcastMs = millis();
     }
 
     // 每 10 秒：清理 5 分钟没有任何包的幽灵对端，并打印网络摘要，便于定位"收不到"的原因
