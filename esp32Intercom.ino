@@ -1,11 +1,14 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.32   （2026-12-14）WiFi 连上后主动 ping 对端表里每个 IP，强制 lwIP 立即发 ARP 填 ARP 表。
-        否则 lwIP 被动等心跳触发 ARP，重传节奏 3→6→12→每分钟一次，多台一起断电重启时可能几十分钟才通。
+  当前版本：v1.33   （2026-12-14）修复对端表被误删并写空 Flash 的恶性 bug：
+        loadPeers 载入的条目 lastSeenMs=0，被 peerExpire 当成"5 分钟没包"清掉，
+        随后把空表写回 Flash，导致多台设备同时断电重启后永久失联、配网页对端列表全空。
+        现在 lastSeenMs==0（本次上电未收到过）不参与 5 分钟过期，改为上电 30 分钟仍无回复才清。
+        同时兜底广播从"最多 2 次后停手"改为"一直无在线对端就每 60 秒一次、不限次数"。
         （改版本号时此处与下方 FW_VERSION 一起改）
-        v1.30：上电改为「先心跳、连上即停、60s 兜底×2」，不再周期广播。
         v1.31：新增双键同按手动广播报到。
         v1.32：WiFi 连上后 ping 对端 IP 预热 ARP，解决多台同时上电随机连不上。
+        v1.33：修复对端表误删+空表落盘导致永久失联；兜底广播不限次数。
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -45,7 +48,7 @@
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
 
-#define FW_VERSION "v1.32"
+#define FW_VERSION "v1.33"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -334,15 +337,22 @@ static uint8_t peerFreshCount()
 }
 
 // 清掉 5 分钟没有任何包的条目，避免旧 IP 的幽灵条目长期占着表位
+// 清掉 5 分钟没有任何包的条目，避免旧 IP 的幽灵条目长期占着表位
 // 手动添加的对端不清：用户明确指定了 IP，哪怕暂时不在线也要一直保留
+// 注意：lastSeenMs==0 表示本次上电还没收到过它的包（刚从 Flash 载入），绝不能当成"5 分钟没包"清掉，
+// 否则多台设备同时断电重启、ARP 表全空时会误删全部条目并把空表写回 Flash，导致永久失联。
 static void peerExpire()
 {
-  static const uint32_t PEER_EXPIRE_MS = 5UL * 60UL * 1000UL;
+  static const uint32_t PEER_EXPIRE_MS = 5UL * 60UL * 1000UL;         // 见过后离线 5 分钟清
+  static const uint32_t NEVER_SEEN_EXPIRE_MS = 30UL * 60UL * 1000UL;  // 本次上电 30 分钟仍无回复才清
   bool changed = false;
   uint32_t now = millis();
   portENTER_CRITICAL(&peerMux);
   for (int i = 0; i < MAX_PEERS; i++) {
-    if (peers[i].used && !peers[i].manual && (now - peers[i].lastSeenMs) > PEER_EXPIRE_MS) {
+    if (!peers[i].used || peers[i].manual) continue;
+    bool stale = peers[i].lastSeenMs ? ((now - peers[i].lastSeenMs) > PEER_EXPIRE_MS)
+                                     : (now > NEVER_SEEN_EXPIRE_MS);
+    if (stale) {
       peers[i].used = false;
       peers[i].id = 0;
       peers[i].lastSeenMs = 0;
@@ -920,19 +930,16 @@ void netTask(void *arg)
       broadcastHello();
     }
 
-    // 上电发现策略：先靠对端表单播心跳互联，全程不广播；一旦收到任何对端（有在线对端），
-    // 本次上电彻底不再广播。满 60 秒仍无在线对端才兜底广播一次，最多 2 次（再隔 60 秒），之后停手。
-    // 正常上电（对端 IP 没变）零广播；新设备/连不上的设备 1 分钟后自动广播「我来了」，被在线对端收包即记住。
+    // 上电发现策略：先靠对端表单播心跳互联；一旦收到任何对端（有在线对端），本次上电彻底不再广播。
+    // 若一直没有任何在线对端，则每 60 秒兜底广播一次、不限次数，直到互相发现为止——
+    // 避免"错过前 2 次广播就永久静默"的死锁（表被清空、广播又停了，只能靠双键手动救）。
     static uint32_t helloStartMs = 0;     // 进入已连接心跳流程的时刻（兜底计时起点）
-    static uint8_t  bootBcastCount = 0;   // 已发兜底广播次数（最多 2）
     static uint32_t lastBcastMs = 0;      // 上次兜底广播时刻
     static bool     peerEverSeen = false; // 本次上电是否已单播互联成功
     if (helloStartMs == 0) helloStartMs = millis();
     if (peerFreshCount() > 0) peerEverSeen = true;
-    if (!peerEverSeen && bootBcastCount < 2 &&
-        (millis() - ((bootBcastCount == 0) ? helloStartMs : lastBcastMs) >= 60000)) {
+    if (!peerEverSeen && (millis() - ((lastBcastMs == 0) ? helloStartMs : lastBcastMs) >= 60000)) {
       broadcastHello();
-      bootBcastCount++;
       lastBcastMs = millis();
     }
 
