@@ -1,14 +1,12 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.33   （2026-12-14）修复对端表被误删并写空 Flash 的恶性 bug：
-        loadPeers 载入的条目 lastSeenMs=0，被 peerExpire 当成"5 分钟没包"清掉，
-        随后把空表写回 Flash，导致多台设备同时断电重启后永久失联、配网页对端列表全空。
-        现在 lastSeenMs==0（本次上电未收到过）不参与 5 分钟过期，改为上电 30 分钟仍无回复才清。
-        同时兜底广播从"最多 2 次后停手"改为"一直无在线对端就每 60 秒一次、不限次数"。
+  当前版本：v1.34   （2026-12-14）保留 v1.33 的对端表持久化修复（lastSeenMs==0 不再被误清、
+        不再把空表写回 Flash），兜底广播恢复为「最多 2 次」：上电先心跳，连不上就第 60 秒、
+        第 120 秒各广播一次后停手，避免持续广播干扰路由器；错过可双键同按手动广播。
         （改版本号时此处与下方 FW_VERSION 一起改）
-        v1.31：新增双键同按手动广播报到。
         v1.32：WiFi 连上后 ping 对端 IP 预热 ARP，解决多台同时上电随机连不上。
-        v1.33：修复对端表误删+空表落盘导致永久失联；兜底广播不限次数。
+        v1.33：修复对端表误删+空表落盘导致永久失联。
+        v1.34：兜底广播恢复为最多 2 次，保留对端表持久化修复。
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -48,7 +46,7 @@
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
 
-#define FW_VERSION "v1.33"
+#define FW_VERSION "v1.34"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -931,15 +929,18 @@ void netTask(void *arg)
     }
 
     // 上电发现策略：先靠对端表单播心跳互联；一旦收到任何对端（有在线对端），本次上电彻底不再广播。
-    // 若一直没有任何在线对端，则每 60 秒兜底广播一次、不限次数，直到互相发现为止——
-    // 避免"错过前 2 次广播就永久静默"的死锁（表被清空、广播又停了，只能靠双键手动救）。
+    // 满 60 秒仍无在线对端才兜底广播一次，最多 2 次（再隔 60 秒），之后停手，避免持续广播干扰路由器。
+    // 若两次都错过（对端晚上线），可双键同按手动广播，或在配网页手动填对端 IP。
     static uint32_t helloStartMs = 0;     // 进入已连接心跳流程的时刻（兜底计时起点）
+    static uint8_t  bootBcastCount = 0;   // 已发兜底广播次数（最多 2）
     static uint32_t lastBcastMs = 0;      // 上次兜底广播时刻
     static bool     peerEverSeen = false; // 本次上电是否已单播互联成功
     if (helloStartMs == 0) helloStartMs = millis();
     if (peerFreshCount() > 0) peerEverSeen = true;
-    if (!peerEverSeen && (millis() - ((lastBcastMs == 0) ? helloStartMs : lastBcastMs) >= 60000)) {
+    if (!peerEverSeen && bootBcastCount < 2 &&
+        (millis() - ((bootBcastCount == 0) ? helloStartMs : lastBcastMs) >= 60000)) {
       broadcastHello();
+      bootBcastCount++;
       lastBcastMs = millis();
     }
 
