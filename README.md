@@ -2,7 +2,7 @@
 
 基于 ESP32、ICS-43434 数字麦克风和 MAX98357 功放制作的局域网半双工对讲机。一台按住讲话，同频道的其他设备可同时收听，无需互联网或专用服务器。
 
-当前固件版本：**v1.31**
+当前固件版本：**v1.32**
 
 开源许可证：**MIT**
 
@@ -13,8 +13,8 @@
 ## 演示
 
 - **[在线播放演示视频](https://wudigaogao.github.io/esp32Intercom/)**
-- [下载演示视频（MP4）](https://github.com/wudigaogao/esp32Intercom/releases/download/v1.31/esp32-intercom-demo.mp4)
-- [查看 v1.31 Release](https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.31)
+- [下载演示视频（MP4）](https://github.com/wudigaogao/esp32Intercom/releases/download/v1.32/esp32-intercom-demo.mp4)
+- [查看 v1.32 Release](https://github.com/wudigaogao/esp32Intercom/releases/tag/v1.32)
 
 ## 功能特点
 
@@ -24,6 +24,7 @@
 - 自动生成并保存本机 ID，用于区分讲话设备和过滤自身回声。
 - 对端表**按本机 ID 识别设备**：对端 DHCP 换 IP 后只更新原条目，不会留下"有设备但离线"的幽灵条目。
 - 自动发现对端并保存到 Flash：上电先靠对端表单播心跳互联，连上即不再广播；满 60 秒仍无在线对端才兜底广播一次（每轮 3 个包，最多 2 次，再隔 60 秒），之后停手。日常零广播，语音通讯全程单播；也可同时按 KEY1+KEY2 手动广播报到。
+- **WiFi 连上后主动 ping 对端表里每个 IP**，强制 lwIP 立即发 ARP 请求填满 ARP 表——解决多台设备同时断电重启时 ARP 被动等待心跳触发、重传节奏 3→6→12→每分钟导致的随机几十秒到几十分钟才能通的问题。
 - 5 分钟没有任何包的条目自动清理；手动添加的对端永不过期，重启后仍保留。
 - 新增「对端配置」备用页面（配网页面进入）：显示本机 IP 和同频道其他 5 台设备，自动发现的自动占位，空槽可手动添加 IP，已填的可修改，用于自动扫描失效时兜底。
 - 串口每 10 秒打印网络摘要和每个对端的心跳发送成功/失败次数，便于定位"收不到"的原因。

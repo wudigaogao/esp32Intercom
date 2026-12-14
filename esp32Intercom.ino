@@ -1,11 +1,11 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.31   （2026-12-14）新增「同时按 KEY1+KEY2」手动广播报到（我来了），用于手动触发对端发现；
-        双键期间屏蔽说话/进配网/恢复出厂，全松开复位。上电仍为「先心跳、连上即停、60s 兜底×2」。
+  当前版本：v1.32   （2026-12-14）WiFi 连上后主动 ping 对端表里每个 IP，强制 lwIP 立即发 ARP 填 ARP 表。
+        否则 lwIP 被动等心跳触发 ARP，重传节奏 3→6→12→每分钟一次，多台一起断电重启时可能几十分钟才通。
         （改版本号时此处与下方 FW_VERSION 一起改）
-        v1.29：对端配置网页、手动对端持久化、诊断打印、KEY1 长按 10 秒清对端表。
         v1.30：上电改为「先心跳、连上即停、60s 兜底×2」，不再周期广播。
         v1.31：新增双键同按手动广播报到。
+        v1.32：WiFi 连上后 ping 对端 IP 预热 ARP，解决多台同时上电随机连不上。
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -45,7 +45,7 @@
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
 
-#define FW_VERSION "v1.31"
+#define FW_VERSION "v1.32"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -99,22 +99,48 @@ struct PeerEntry {
 #define AUDIO_QUEUE_FRAMES  8        // 抖动缓冲：8 帧 = 160ms，抗网络抖动（容量不影响常态延时）
 #define AUDIO_PLAY_GAIN     1        // 播放增益倍数：音量已在麦克风端 >>11 放大，这里保持 1
 
+// peerSnapshot 前向声明：arpRefresh 定义在它之前，需要提前声明
+static uint8_t peerSnapshot(PeerEntry *out, bool onlyFresh);
+
 // 轻量 Ping 网关（只发不收），触发 ARP 请求刷新路由器 ARP 表
+// WiFi 刚连上后主动 ping 网关 + 对端表里的每个 IP，强制 lwIP 立即发 ARP 请求、填 ARP 表。
+// 否则 lwIP 只会被动等心跳触发 ARP 解析，而 ARP 重传节奏是 3→6→12→每分钟一次——
+// 多台设备同时断电重启时，双方 ARP 表全空，心跳会丢几十秒到几分钟才碰巧"撞"上。
 void arpRefresh() {
   uint32_t gw = (uint32_t)WiFi.gatewayIP();
-  if (gw == 0 || gw == 0xFFFFFFFF) return;
-  esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
-  cfg.count = 1; cfg.interval_ms = 10; cfg.timeout_ms = 100;
-  cfg.target_addr.type = IPADDR_TYPE_V4;
-  cfg.target_addr.u_addr.ip4.addr = gw;
-  esp_ping_callbacks_t cb = {};
-  esp_ping_handle_t h = nullptr;
-  if (esp_ping_new_session(&cfg, &cb, &h) == ESP_OK) {
-    esp_ping_start(h);
-    delay(200);
-    esp_ping_stop(h);
-    esp_ping_delete_session(h);
+  if (gw && gw != 0xFFFFFFFF) {
+    esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
+    cfg.count = 1; cfg.interval_ms = 10; cfg.timeout_ms = 200;
+    cfg.target_addr.type = IPADDR_TYPE_V4;
+    cfg.target_addr.u_addr.ip4.addr = gw;
+    esp_ping_callbacks_t cb = {};
+    esp_ping_handle_t h = nullptr;
+    if (esp_ping_new_session(&cfg, &cb, &h) == ESP_OK) {
+      esp_ping_start(h); delay(250); esp_ping_stop(h); esp_ping_delete_session(h);
+    }
   }
+  // 对端表里的每个 IP 都 ping 一次，触发 lwIP 对它们发 ARP。对端可能还没开机，
+  // ping 大概率超时没关系——关键是 ARP 请求已经发出去了，对端一开机就能回、双方立即通。
+  IPAddress me = WiFi.localIP();
+  uint8_t pinged = 0;
+  // 用 peerSnapshot 拿一份对端表快照，避免 arpRefresh 在文件里比 peers[] 定义早而未声明
+  PeerEntry snap[MAX_PEERS];
+  uint8_t n = peerSnapshot(snap, false);
+  for (uint8_t i = 0; i < n; i++) {
+    uint32_t tip = ipToU32(snap[i].ip);
+    if (tip == 0 || tip == ipToU32(me)) continue;
+    esp_ping_config_t pc = ESP_PING_DEFAULT_CONFIG();
+    pc.count = 1; pc.interval_ms = 10; pc.timeout_ms = 150;
+    pc.target_addr.type = IPADDR_TYPE_V4;
+    pc.target_addr.u_addr.ip4.addr = tip;
+    esp_ping_callbacks_t ccb = {};
+    esp_ping_handle_t ph = nullptr;
+    if (esp_ping_new_session(&pc, &ccb, &ph) == ESP_OK) {
+      esp_ping_start(ph); delay(200); esp_ping_stop(ph); esp_ping_delete_session(ph);
+      pinged++;
+    }
+  }
+  if (pinged) Serial.printf("ARP 预热：已 ping %u 个对端 IP（强制 lwIP 发 ARP）\n", (unsigned)pinged);
 }
 
 // 一对多：所有板都往广播地址发同一帧，包内带频道号，收端按频道过滤；
