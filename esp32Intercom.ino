@@ -1,11 +1,11 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.30   （2026-12-14）上电不再自动周期广播：先靠对端表单播心跳互联，连上即不再广播；
-        满 60 秒仍无在线对端才兜底广播一次，最多 2 次（再隔 60 秒）。日常零广播，减少路由器干扰。
+  当前版本：v1.31   （2026-12-14）新增「同时按 KEY1+KEY2」手动广播报到（我来了），用于手动触发对端发现；
+        双键期间屏蔽说话/进配网/恢复出厂，全松开复位。上电仍为「先心跳、连上即停、60s 兜底×2」。
         （改版本号时此处与下方 FW_VERSION 一起改）
-        v1.28：广播报到改为每 15 秒一轮共 4 轮，解决开机时两边错过第一轮导致长时间不通。
         v1.29：对端配置网页、手动对端持久化、诊断打印、KEY1 长按 10 秒清对端表。
         v1.30：上电改为「先心跳、连上即停、60s 兜底×2」，不再周期广播。
+        v1.31：新增双键同按手动广播报到。
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -45,7 +45,7 @@
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
 
-#define FW_VERSION "v1.30"
+#define FW_VERSION "v1.31"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -195,6 +195,7 @@ StreamBufferHandle_t txStream = nullptr;   // 麦克风 -> 网络
 StreamBufferHandle_t rxStream = nullptr;   // 网络 -> 喇叭
 volatile bool pttActive = false;
 volatile uint32_t g_k1TalkUntil = 0;       // KEY1 短按的发送窗口截止时刻（0=不在窗口内）
+volatile bool manualBcastReq = false;      // 双键同按请求手动广播（由 netTask 在 udp 上下文里发）
 volatile bool netReady = false;
 volatile uint32_t lastRxMs = 0;
 volatile uint32_t rxPktCount = 0;
@@ -885,6 +886,12 @@ void netTask(void *arg)
         if (txFailStreak < 255) txFailStreak++;
         // 发送连续失败由前面的 rebuildUdpChannel() 自愈（重建 UDP socket），不再触发广播
       }
+    }
+
+    // 手动广播：双键同按置位 manualBcastReq，这里在 netTask 的 udp 上下文里发，避免与心跳抢 socket
+    if (manualBcastReq) {
+      manualBcastReq = false;
+      broadcastHello();
     }
 
     // 上电发现策略：先靠对端表单播心跳互联，全程不广播；一旦收到任何对端（有在线对端），
@@ -2001,8 +2008,18 @@ void updatePtt()
     Serial.println(k2Stable ? "KEY2 按住：发送" : "KEY2 松开：停止");
   }
 
+  // 双键同按 = 手动广播报到：只置标志由 netTask 发；期间屏蔽说话/配网/恢复出厂，全松开才复位
+  static bool bothActive = false;
+  if (!bothActive && k1Stable && k2Stable) {
+    bothActive = true;
+    manualBcastReq = true;
+    g_k1TalkUntil = 0;                 // 取消 KEY1 可能已开启的发送窗口
+    Serial.println("双键同按：手动广播报到（我来了）");
+  }
+  if (bothActive && !k1Stable && !k2Stable) bothActive = false;
+
   // KEY1 长按 5 秒进入配网，同时取消本次发送窗口
-  if (k1Stable && !k1ConfigDone && !isAPMode && (now - k1PressAt) >= KEY1_CONFIG_HOLD_MS) {
+  if (k1Stable && !bothActive && !k1ConfigDone && !isAPMode && (now - k1PressAt) >= KEY1_CONFIG_HOLD_MS) {
     k1ConfigDone = true;
     g_k1TalkUntil = 0;
     Serial.println("长按 KEY1 5 秒：进入配网（继续按住到 10 秒可恢复出厂设置）");
@@ -2010,7 +2027,7 @@ void updatePtt()
   }
 
   // KEY1 长按 10 秒恢复出厂：清除 WiFi/频道/重试次数/本机编号 + 对端表（含手动添加的 IP）
-  if (k1Stable && !k1ClearDone && (now - k1PressAt) >= KEY1_CLEAR_HOLD_MS) {
+  if (k1Stable && !bothActive && !k1ClearDone && (now - k1PressAt) >= KEY1_CLEAR_HOLD_MS) {
     k1ClearDone = true;
     pttActive = false;
     if (txStream) xStreamBufferReset(txStream);
@@ -2021,7 +2038,7 @@ void updatePtt()
     ESP.restart();
   }
 
-  bool userWant = k2Stable || (!k1ConfigDone && (int32_t)(g_k1TalkUntil - now) > 0);
+  bool userWant = !bothActive && (k2Stable || (!k1ConfigDone && (int32_t)(g_k1TalkUntil - now) > 0));
   if (isAPMode) userWant = false;
 
   // 半双工信令仲裁：别人正在说话（300ms 内有音频）时不发声，避免互相盖住
