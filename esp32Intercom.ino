@@ -1,12 +1,10 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.34   （2026-12-14）保留 v1.33 的对端表持久化修复（lastSeenMs==0 不再被误清、
-        不再把空表写回 Flash），兜底广播恢复为「最多 2 次」：上电先心跳，连不上就第 60 秒、
-        第 120 秒各广播一次后停手，避免持续广播干扰路由器；错过可双键同按手动广播。
-        （改版本号时此处与下方 FW_VERSION 一起改）
-        v1.32：WiFi 连上后 ping 对端 IP 预热 ARP，解决多台同时上电随机连不上。
-        v1.33：修复对端表误删+空表落盘导致永久失联。
-        v1.34：兜底广播恢复为最多 2 次，保留对端表持久化修复。
+  当前版本：v1.42   （2026-12-16）配网页面「对端配置（备用）」按钮改为天蓝色。
+        v1.41：KEY1+KEY2 组合键由广播报到改为 60 秒 BLE 配对，交换 ID/IP/MAC 并写入
+        静态 ARP，配对结果存 Flash；删除无效的广播报到、周期免费 ARP 和二层黑洞提示。
+        v1.40：修正自愈误触发，ARP 未解析时不再每 30 秒重建 UDP。
+        （改版本号时此处与下方 FW_VERSION 一起改；这里只保留最近 3 条记录）
 
   硬件：
     KEY1 = IO13，KEY2 = IO14（INPUT_PULLUP，按下为低）
@@ -26,10 +24,15 @@
        空密码保留原值、保存并重启。本板未引出 IO0，改为长按 KEY1 五秒进配网。
     4. 按键：短按 KEY1 发送 6 秒（到点自动停，不用一直按）；长按 KEY1 五秒进配网；
        长按 KEY1 十秒恢复出厂设置并重启（WiFi、频道、本机编号、对端表全部清除）；
-       按住 KEY2 说话，松开立即停止。
+       按住 KEY2 说话，松开立即停止；同时按住 KEY1+KEY2 启动蓝牙配对。
+    5. 蓝牙配对：两块板分别按 KEY1+KEY2，60 秒内通过 BLE 交换 ID/IP/MAC，
+       然后写死静态 ARP，之后直接单播，不再依赖广播发现。配对结果存 Flash，
+       配一次即可；配对期间 LED 以 100ms 间隔快闪，60 秒到点自动关闭蓝牙。
+       按键不便操作时，也可在网页「对端配置（备用）」里手动填写对端 IP + MAC。
 
   编译：
     Arduino IDE -> 开发板 "ESP32 Dev Module"。
+    Partition Scheme 选择 "Huge APP (3MB No OTA/1MB SPIFFS)"，避免 BLE 库导致固件超出默认分区。
     推荐 ESP32 Arduino 核心 3.x（本机为 3.3.12，使用 driver/i2s_std 新驱动）；
     代码内已保留 2.0.x 的旧版 driver/i2s 兼容分支。
 */
@@ -45,8 +48,15 @@
 #include <freertos/stream_buffer.h>
 #include "esp_arduino_version.h"
 #include "ping/ping_sock.h"
+#include "lwip/etharp.h"      // etharp_find_addr：直接查本机 ARP 表，判断对端 MAC 是否已解析
+#include "lwip/netif.h"
+#include "lwip/tcpip.h"       // LOCK_TCPIP_CORE / UNLOCK_TCPIP_CORE：调 lwIP 核心函数必须先拿锁
+#include <BLEDevice.h>        // 蓝牙配对：双键同按后 BLE 广播 + 扫描，互换 IP/MAC
+#include <BLEAdvertisedDevice.h>
+#include <BLEAdvertising.h>
+#include <BLEScan.h>
 
-#define FW_VERSION "v1.34"
+#define FW_VERSION "v1.42"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -65,6 +75,8 @@ struct PeerEntry {
   uint32_t  lastSeenMs;
   bool      used;
   bool      manual;      // 网页手动添加的对端：永不过期，重启后仍保留
+  bool      paired;      // 蓝牙配对记下的对端：永不过期，重启后仍保留
+  uint8_t   mac[6];      // 对端 WiFi MAC，用来写死静态 ARP；全 0 = 未知
 };
 
 /* ========================= 引脚 ========================= */
@@ -102,6 +114,7 @@ struct PeerEntry {
 
 // peerSnapshot 前向声明：arpRefresh 定义在它之前，需要提前声明
 static uint8_t peerSnapshot(PeerEntry *out, bool onlyFresh);
+void savePeers();   // pairTick() 在它定义之前就要用
 
 // 轻量 Ping 网关（只发不收），触发 ARP 请求刷新路由器 ARP 表
 // WiFi 刚连上后主动 ping 网关 + 对端表里的每个 IP，强制 lwIP 立即发 ARP 请求、填 ARP 表。
@@ -142,6 +155,40 @@ void arpRefresh() {
     }
   }
   if (pinged) Serial.printf("ARP 预热：已 ping %u 个对端 IP（强制 lwIP 发 ARP）\n", (unsigned)pinged);
+}
+
+// 查本机 ARP 表：true = 对端 IP 的 MAC 已解析成功（表项处于 STABLE）。
+// 这是判断"单播能不能真送到对端"最可靠的依据：udp.endPacket() 在 ARP 还没解析时
+// 同样返回成功（包只是进了 lwIP 的 pending 队列），所以看发送成功率根本发现不了问题。
+bool arpResolved(const IPAddress &ip)
+{
+  struct netif *nif = netif_default;
+  if (!nif) return false;
+  ip4_addr_t target;
+  target.addr = (uint32_t)ip;
+  struct eth_addr *eth = nullptr;
+  const ip4_addr_t *found = nullptr;
+  // etharp_* 是 lwIP 核心函数，从非 tcpip 线程调用必须先拿核心锁，
+  // 否则开了线程安全检查的配置会直接断言崩溃（表现为开机卡在启动页反复重启）。
+  LOCK_TCPIP_CORE();
+  bool ok = etharp_find_addr(nif, &target, &eth, &found) >= 0;
+  UNLOCK_TCPIP_CORE();
+  return ok;
+}
+
+// 发一个免费 ARP（Gratuitous ARP）：广播「本机 IP → 本机 MAC」。
+// 作用：强制路由器刷新「本机 MAC 在哪个端口」的桥表项。路由器长时间运行后桥表会错乱，
+// 表现就是网关能 ping 通、客户端之间却怎么都不通，只有重启路由器才恢复——
+// 而这个帧是客户端侧唯一能主动纠正它的手段。
+// 每块板都必须发：黑洞如果出在「对端 MAC」的表项上，只有对端自己发才能纠正。
+void sendGratuitousArp()
+{
+  struct netif *nif = netif_default;
+  if (!nif) return;
+  if ((uint32_t)WiFi.localIP() == 0) return;   // 没拿到 IP 时不发
+  LOCK_TCPIP_CORE();
+  etharp_gratuitous(nif);
+  UNLOCK_TCPIP_CORE();
 }
 
 // 一对多：所有板都往广播地址发同一帧，包内带频道号，收端按频道过滤；
@@ -222,7 +269,6 @@ StreamBufferHandle_t txStream = nullptr;   // 麦克风 -> 网络
 StreamBufferHandle_t rxStream = nullptr;   // 网络 -> 喇叭
 volatile bool pttActive = false;
 volatile uint32_t g_k1TalkUntil = 0;       // KEY1 短按的发送窗口截止时刻（0=不在窗口内）
-volatile bool manualBcastReq = false;      // 双键同按请求手动广播（由 netTask 在 udp 上下文里发）
 volatile bool netReady = false;
 volatile uint32_t lastRxMs = 0;
 volatile uint32_t rxPktCount = 0;
@@ -293,6 +339,11 @@ static bool peerTouch(const IPAddress &ip, uint16_t id)
     isNew = true;
     slot = (freeSlot >= 0) ? freeSlot : oldest;   // 表满时替换最久没见到的
   }
+  // 新条目复用旧表位时，必须同时清空旧 MAC 和配对标志
+  if (isNew) {
+    memset(peers[slot].mac, 0, sizeof(peers[slot].mac));
+    peers[slot].paired = false;
+  }
   peers[slot].ip = ip;
   peers[slot].id = id;
   peers[slot].lastSeenMs = millis();
@@ -305,8 +356,8 @@ static bool peerTouch(const IPAddress &ip, uint16_t id)
   return isNew;
 }
 
-// 拷贝对端快照；onlyFresh=true 时只返回最近 30 秒有包的对端（用来发语音）
-// 手动添加的对端不受 30 秒限制：用户明确指定了 IP，一直向它发单播
+// 拷贝对端快照；onlyFresh=true 时只返回最近 30 秒有包的对端（用来发语音）。
+// 手动/蓝牙配对的对端不受 30 秒限制：已经明确指定 IP/MAC，一直向它发单播。
 static uint8_t peerSnapshot(PeerEntry *out, bool onlyFresh)
 {
   uint8_t n = 0;
@@ -314,7 +365,8 @@ static uint8_t peerSnapshot(PeerEntry *out, bool onlyFresh)
   portENTER_CRITICAL(&peerMux);
   for (int i = 0; i < MAX_PEERS && n < MAX_PEERS; i++) {
     if (!peers[i].used) continue;
-    if (onlyFresh && !peers[i].manual && (now - peers[i].lastSeenMs) > PEER_HOLD_MS) continue;
+    if (onlyFresh && !peers[i].manual && !peers[i].paired &&
+        (now - peers[i].lastSeenMs) > PEER_HOLD_MS) continue;
     out[n++] = peers[i];
   }
   portEXIT_CRITICAL(&peerMux);
@@ -335,8 +387,7 @@ static uint8_t peerFreshCount()
 }
 
 // 清掉 5 分钟没有任何包的条目，避免旧 IP 的幽灵条目长期占着表位
-// 清掉 5 分钟没有任何包的条目，避免旧 IP 的幽灵条目长期占着表位
-// 手动添加的对端不清：用户明确指定了 IP，哪怕暂时不在线也要一直保留
+// 手动添加和蓝牙配对的对端不清：哪怕暂时不在线也要一直保留
 // 注意：lastSeenMs==0 表示本次上电还没收到过它的包（刚从 Flash 载入），绝不能当成"5 分钟没包"清掉，
 // 否则多台设备同时断电重启、ARP 表全空时会误删全部条目并把空表写回 Flash，导致永久失联。
 static void peerExpire()
@@ -347,7 +398,7 @@ static void peerExpire()
   uint32_t now = millis();
   portENTER_CRITICAL(&peerMux);
   for (int i = 0; i < MAX_PEERS; i++) {
-    if (!peers[i].used || peers[i].manual) continue;
+    if (!peers[i].used || peers[i].manual || peers[i].paired) continue;
     bool stale = peers[i].lastSeenMs ? ((now - peers[i].lastSeenMs) > PEER_EXPIRE_MS)
                                      : (now > NEVER_SEEN_EXPIRE_MS);
     if (stale) {
@@ -359,6 +410,262 @@ static void peerExpire()
   }
   portEXIT_CRITICAL(&peerMux);
   if (changed) peersDirty = true;
+}
+
+/* ========================= 蓝牙配对（KEY1+KEY2） =========================
+   双键同按进入 60 秒配对窗口：本机同时进行 BLE 广播和扫描，厂商数据中带
+   本机 ID/IP/MAC。扫到同频道、同协议的对讲机后，互相记下并写死静态 ARP，
+   以后直接单播，不再依赖路由器转发二层广播。配对期间 LED 快闪作为提示。 */
+#define PAIR_MAGIC      0x4950      // 'I' 'P'
+#define PAIR_PROTO      1           // 配对协议版本：所有板必须一致
+#define PAIR_WINDOW_MS  60000UL     // 每次按双键的配对窗口（毫秒）
+
+struct __attribute__((packed)) PairPayload {
+  uint16_t magic;
+  uint8_t  version;
+  uint8_t  channel;
+  uint16_t id;
+  uint32_t ip;
+  uint8_t  mac[6];
+};
+static_assert(sizeof(PairPayload) == 16, "PairPayload size mismatch");
+
+static volatile bool     pairingActive = false;   // 配对窗口是否打开（LED 据此快闪）
+static volatile uint32_t pairEndMs     = 0;       // 配对窗口结束时刻
+static volatile uint8_t  pairFound     = 0;       // 本次配对新记下的对端个数
+static volatile uint16_t pairAdvSeen   = 0;       // 本次配对收到的广播条数（诊断用）
+static bool  bleReady    = false;                 // BLE 协议栈是否已初始化
+static bool  pairAdvOn   = false;                 // 当前是否正在广播
+static bool  pairTaskUp  = false;                 // 扫描任务是否已创建
+
+// 写死一条静态 ARP：ip → mac。必须在 lwIP 核心锁里改 ARP 表。
+static void arpAddStatic(const IPAddress &ip, const uint8_t *mac)
+{
+  struct netif *nif = netif_default;
+  uint32_t v = ipToU32(ip);
+  if (!nif || !mac || v == 0 || v == 0xFFFFFFFFUL) return;
+#if ETHARP_SUPPORT_STATIC_ENTRIES
+  ip4_addr_t target;
+  target.addr = v;
+  struct eth_addr ea;
+  memcpy(ea.addr, mac, 6);
+  LOCK_TCPIP_CORE();
+  err_t e = etharp_add_static_entry(&target, &ea);
+  UNLOCK_TCPIP_CORE();
+  if (e != ERR_OK) {
+    Serial.printf("静态 ARP 写入失败(%d)：%s\n", (int)e, ip.toString().c_str());
+  }
+#else
+  Serial.println("本核心未开启 ETHARP_SUPPORT_STATIC_ENTRIES，静态 ARP 不可用");
+#endif
+}
+
+// 把对端表里所有已知 MAC 重新写成静态 ARP，开机/重连后不用再配对。
+static void applyPairedArp()
+{
+  PeerEntry snap[MAX_PEERS];
+  uint8_t n = peerSnapshot(snap, false);
+  for (uint8_t i = 0; i < n; i++) {
+    if (!(snap[i].mac[0] | snap[i].mac[1] | snap[i].mac[2] |
+          snap[i].mac[3] | snap[i].mac[4] | snap[i].mac[5])) continue;
+    arpAddStatic(snap[i].ip, snap[i].mac);
+  }
+}
+
+// 配对一个对端：写入对端表 + 写死静态 ARP。由 BLE 扫描回调（BT 任务）调用。
+static void peerAddPaired(uint16_t id, const IPAddress &ip, const uint8_t *mac)
+{
+  if (id == 0 || id == myId || ipToU32(ip) == 0) return;
+  bool isNew = false, macNew = false;
+  portENTER_CRITICAL(&peerMux);
+  int slot = -1, freeSlot = -1, oldest = 0;
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peers[i].used && peers[i].id == id) { slot = i; break; }
+    if (!peers[i].used && freeSlot < 0) freeSlot = i;
+    if (peers[i].used && peers[i].lastSeenMs < peers[oldest].lastSeenMs) oldest = i;
+  }
+  if (slot < 0) {
+    for (int i = 0; i < MAX_PEERS; i++) {
+      if (peers[i].used && peers[i].ip == ip) { slot = i; break; }
+    }
+  }
+  if (slot < 0) {
+    isNew = true;
+    slot = (freeSlot >= 0) ? freeSlot : oldest;
+  }
+  if (memcmp(peers[slot].mac, mac, 6) != 0) {
+    memcpy(peers[slot].mac, mac, 6);
+    macNew = true;
+  }
+  peers[slot].ip = ip;
+  peers[slot].id = id;
+  peers[slot].used = true;
+  peers[slot].paired = true;
+  portEXIT_CRITICAL(&peerMux);
+
+  arpAddStatic(ip, mac);
+  if (isNew || macNew) {
+    peersDirty = true;
+    if (pairFound < 255) pairFound++;
+    Serial.printf("蓝牙配对：记住对端 %04X IP=%s MAC=%02X:%02X:%02X:%02X:%02X:%02X\n",
+                  (unsigned)id, ip.toString().c_str(),
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  }
+}
+
+// 解析 BLE 厂商数据：不同协议栈可能带或不带 2 字节公司 ID，前 4 字节内容错查找 magic。
+static void pairHandleAdv(const uint8_t *d, size_t n)
+{
+  if (!pairingActive || n < sizeof(PairPayload)) return;
+  pairAdvSeen++;
+  int off = -1;
+  for (size_t i = 0; i + sizeof(PairPayload) <= n && i < 4; i++) {
+    if (d[i] == (uint8_t)(PAIR_MAGIC & 0xFF) && d[i + 1] == (uint8_t)(PAIR_MAGIC >> 8)) {
+      off = (int)i;
+      break;
+    }
+  }
+  if (off < 0) return;
+  PairPayload pkt;
+  memcpy(&pkt, d + off, sizeof(pkt));
+  static uint8_t hitLogged = 0;
+  if (hitLogged < 3) {
+    hitLogged++;
+    IPAddress pip = u32ToIp(pkt.ip);
+    Serial.printf("配对扫描：命中#%u 偏移%d 长度%u ID=%04X 频道%u 版本%u IP=%s\n",
+                  (unsigned)hitLogged, off, (unsigned)n, (unsigned)pkt.id, (unsigned)pkt.channel,
+                  (unsigned)pkt.version, pip.toString().c_str());
+  }
+  if (pkt.magic != PAIR_MAGIC || pkt.version != PAIR_PROTO) return;
+  if (pkt.channel != channel) {
+    Serial.printf("配对扫描：扫到对讲机 %04X，但频道 %u ≠ 本机 %u，已忽略\n",
+                  (unsigned)pkt.id, (unsigned)pkt.channel, (unsigned)channel);
+    return;
+  }
+  if (pkt.id == myId) return;
+  peerAddPaired(pkt.id, u32ToIp(pkt.ip), pkt.mac);
+}
+
+class PairScanCallback : public BLEAdvertisedDeviceCallbacks {
+public:
+  void onResult(BLEAdvertisedDevice dev) override {
+    String m = dev.getManufacturerData();
+    if (m.length() >= (int)sizeof(PairPayload)) {
+      pairHandleAdv((const uint8_t *)m.c_str(), m.length());
+    }
+  }
+};
+
+// 配对窗口内反复扫描 2 秒；窗口关闭后彻底释放蓝牙，再退出任务。
+static void pairBleTask(void *arg)
+{
+  BLEScan *scan = BLEDevice::getScan();
+  while (pairingActive) {
+    scan->start(2, false);
+    scan->clearResults();
+    static uint32_t lastProgress = 0;
+    if (millis() - lastProgress >= 10000) {
+      lastProgress = millis();
+      Serial.printf("配对进度：已收广播 %u 条，记下 %u 个对端\n",
+                    (unsigned)pairAdvSeen, (unsigned)pairFound);
+    }
+  }
+  BLEDevice::deinit(true);
+  bleReady = false;
+  pairAdvOn = false;
+  pairTaskUp = false;
+  Serial.println("蓝牙已关闭（配对结束后不再占用射频）");
+  vTaskDelete(NULL);
+}
+
+// 打开配对窗口：BLE 广播本机 ID/IP/MAC，同时扫描其他对讲机。
+static void startPairing()
+{
+  if (isAPMode || WiFi.status() != WL_CONNECTED) {
+    Serial.println("KEY1+KEY2：还没连上 WiFi，先长按 KEY1 5 秒配网，联网后再配对");
+    return;
+  }
+  if (pairingActive) {
+    pairEndMs = millis() + PAIR_WINDOW_MS;
+    Serial.println("蓝牙配对：已续期 60 秒");
+    return;
+  }
+  if (pairTaskUp) {
+    Serial.println("上一次配对正在关闭蓝牙，稍等 1-2 秒再按 KEY1+KEY2");
+    return;
+  }
+
+  pairFound = 0;
+  pairAdvSeen = 0;
+  pairEndMs = millis() + PAIR_WINDOW_MS;
+  pairingActive = true;
+
+  if (!bleReady) {
+    if (!BLEDevice::init("IP-Intercom")) {
+      Serial.println("蓝牙初始化失败（内存不足？），本次配对取消");
+      pairingActive = false;
+      return;
+    }
+    bleReady = true;
+  }
+
+  PairPayload pp;
+  pp.magic = PAIR_MAGIC;
+  pp.version = PAIR_PROTO;
+  pp.channel = channel;
+  pp.id = myId;
+  pp.ip = ipToU32(WiFi.localIP());
+  WiFi.macAddress(pp.mac);
+
+  BLEAdvertisementData advData;
+  advData.setFlags(0x06);
+  advData.setManufacturerData(String((const char *)&pp, sizeof(pp)));
+  BLEAdvertising *pAdv = BLEDevice::getAdvertising();
+  pAdv->setAdvertisementData(advData);
+  pAdv->setMinInterval(160);
+  pAdv->setMaxInterval(160);
+  if (!pAdv->start()) Serial.println("蓝牙广播启动失败（配对可能收不到对端）");
+  else                 Serial.println("蓝牙广播已启动（100ms 间隔，等对端扫描）");
+  pairAdvOn = true;
+
+  BLEScan *scan = BLEDevice::getScan();
+  static PairScanCallback cb;
+  scan->setAdvertisedDeviceCallbacks(&cb, true, true);
+  scan->setActiveScan(false);
+  scan->setInterval(100);
+  scan->setWindow(80);
+  if (!pairTaskUp) {
+    pairTaskUp = true;
+    xTaskCreatePinnedToCore(pairBleTask, "pair", 4096, nullptr, 2, nullptr, 0);
+  }
+
+  Serial.printf("蓝牙配对：开始 %u 秒（CH%u ID=%04X IP=%s MAC=%s）→ 另一块板也按 KEY1+KEY2\n",
+                (unsigned)(PAIR_WINDOW_MS / 1000), (unsigned)channel, (unsigned)myId,
+                WiFi.localIP().toString().c_str(), WiFi.macAddress().c_str());
+}
+
+static void stopPairing(const char *why)
+{
+  if (!pairingActive) return;
+  // 先停广播再清窗口标志，避免扫描任务 deinit 与广播操作并发。
+  if (pairAdvOn) {
+    BLEAdvertising *pAdv = BLEDevice::getAdvertising();
+    if (pAdv) pAdv->stop();
+    pairAdvOn = false;
+  }
+  pairingActive = false;
+  Serial.printf("蓝牙配对结束（%s）：记下 %u 个对端，本次共收到广播 %u 条\n",
+                why, (unsigned)pairFound, (unsigned)pairAdvSeen);
+}
+
+static void pairTick()
+{
+  if (!pairingActive) return;
+  if ((int32_t)(millis() - pairEndMs) < 0) return;
+  stopPairing("60 秒到点");
+  applyPairedArp();
+  savePeers();
+  peersDirty = false;
 }
 
 void loadPeers()
@@ -376,12 +683,18 @@ void loadPeers()
     uint16_t id = p.getUShort(k, 0);
     sprintf(k, "m%u", (unsigned)i);
     bool man = p.getBool(k, false);
+    sprintf(k, "k%u", (unsigned)i);
+    uint64_t macv = p.getULong64(k, 0);
+    sprintf(k, "p%u", (unsigned)i);
+    bool pr = p.getBool(k, false);
     if (ip != 0) {
       peers[cnt].ip = u32ToIp(ip);
       peers[cnt].id = id;
       peers[cnt].lastSeenMs = 0;
       peers[cnt].used = true;
       peers[cnt].manual = man;
+      peers[cnt].paired = pr;
+      for (int b = 0; b < 6; b++) peers[cnt].mac[b] = (uint8_t)(macv >> (8 * b));
       cnt++;
     }
   }
@@ -394,6 +707,8 @@ void savePeers()
   uint32_t ips[MAX_PEERS];
   uint16_t ids[MAX_PEERS];
   bool mans[MAX_PEERS];
+  bool prs[MAX_PEERS];
+  uint64_t macs[MAX_PEERS];
   uint8_t n = 0;
   portENTER_CRITICAL(&peerMux);
   for (int i = 0; i < MAX_PEERS; i++) {
@@ -401,6 +716,10 @@ void savePeers()
     ips[n] = ipToU32(peers[i].ip);
     ids[n] = peers[i].id;
     mans[n] = peers[i].manual;
+    prs[n] = peers[i].paired;
+    uint64_t mv = 0;
+    for (int b = 0; b < 6; b++) mv |= ((uint64_t)peers[i].mac[b]) << (8 * b);
+    macs[n] = mv;
     n++;
   }
   portEXIT_CRITICAL(&peerMux);
@@ -412,13 +731,63 @@ void savePeers()
     sprintf(k, "ip%u", (unsigned)i); p.putUInt(k, ips[i]);
     sprintf(k, "id%u", (unsigned)i); p.putUShort(k, ids[i]);
     sprintf(k, "m%u",  (unsigned)i); p.putBool(k, mans[i]);
+    sprintf(k, "p%u",  (unsigned)i); p.putBool(k, prs[i]);
+    sprintf(k, "k%u",  (unsigned)i); p.putULong64(k, macs[i]);
   }
   p.end();
 }
 
-// 手动对端：只在"自动扫描发现不了对方"时使用（例如路由器拦广播、对端换了 IP）。
-// 写入 NVS 后重启仍保留；本板每 2 秒向它单播心跳，一收到它的心跳就会自动补齐编号。
+// 手动对端写入 NVS 后重启仍保留；填写 MAC 后写死静态 ARP，效果等同蓝牙配对。
 static const uint8_t MAX_MANUAL_PEERS = 4;
+
+static int hexVal(char c)
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// 支持 AA:BB:CC:DD:EE:FF、AA-BB-CC-DD-EE-FF、AABBCCDDEEFF；留空为全 0。
+static bool parseMacStr(const String &s, uint8_t mac[6])
+{
+  memset(mac, 0, 6);
+  String t;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == ':' || c == '-' || c == ' ' || c == '.') continue;
+    t += c;
+  }
+  if (t.length() == 0) return true;
+  if (t.length() != 12) return false;
+  for (int i = 0; i < 6; i++) {
+    int hi = hexVal(t[i * 2]), lo = hexVal(t[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    mac[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return true;
+}
+
+static String macToString(const uint8_t *mac)
+{
+  char b[20];
+  snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return String(b);
+}
+
+static void arpDelStatic(const IPAddress &ip)
+{
+  uint32_t v = ipToU32(ip);
+  if (!netif_default || v == 0) return;
+#if ETHARP_SUPPORT_STATIC_ENTRIES
+  ip4_addr_t target;
+  target.addr = v;
+  LOCK_TCPIP_CORE();
+  etharp_remove_static_entry(&target);
+  UNLOCK_TCPIP_CORE();
+#endif
+}
 
 // 校验用户填的对端 IP：格式、不能是本机、不能是 .0/.255、同网段（已联网时）
 static bool peerIpOk(const String &ipStr, IPAddress &ip, String &err)
@@ -430,7 +799,6 @@ static bool peerIpOk(const String &ipStr, IPAddress &ip, String &err)
     err = "这不是一个可用的设备 IP";
     return false;
   }
-  // 已联上网时要求同网段；配网热点模式下允许先填好（此时还不知道将来网段）
   if (WiFi.status() == WL_CONNECTED &&
       (ip[0] != me[0] || ip[1] != me[1] || ip[2] != me[2])) {
     err = "必须和本机在同一网段（前三段要和 " + me.toString() + " 相同）";
@@ -439,10 +807,16 @@ static bool peerIpOk(const String &ipStr, IPAddress &ip, String &err)
   return true;
 }
 
-static bool addManualPeer(const String &ipStr, String &err)
+static bool addManualPeer(const String &ipStr, const String &macStr, String &err)
 {
   IPAddress ip;
   if (!peerIpOk(ipStr, ip, err)) return false;
+  uint8_t mac[6];
+  if (!parseMacStr(macStr, mac)) {
+    err = "MAC 格式不对，例如 A0:B1:C2:D3:E4:F5（不知道就留空）";
+    return false;
+  }
+  bool hasMac = (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0;
 
   int result = 0;   // 1=已自动发现、转为手动  2=已存在  3=新增  -1=数量到上限
   portENTER_CRITICAL(&peerMux);
@@ -458,6 +832,7 @@ static bool addManualPeer(const String &ipStr, String &err)
   if (slot >= 0) {
     result = peers[slot].manual ? 2 : 1;
     peers[slot].manual = true;
+    memcpy(peers[slot].mac, mac, 6);
   } else if (manualCount >= MAX_MANUAL_PEERS) {
     result = -1;
   } else {
@@ -466,33 +841,34 @@ static bool addManualPeer(const String &ipStr, String &err)
       result = -1;
     } else {
       peers[s].ip = ip;
-      peers[s].id = 0;          // 还没收到它的心跳，编号未知
+      peers[s].id = 0;
       peers[s].lastSeenMs = 0;
       peers[s].used = true;
       peers[s].manual = true;
+      peers[s].paired = false;
+      memcpy(peers[s].mac, mac, 6);
       result = 3;
     }
   }
   portEXIT_CRITICAL(&peerMux);
 
   if (result == -1) { err = "手动对端最多 4 个"; return false; }
+  if (hasMac) arpAddStatic(ip, mac);
   peersDirty = true;
   savePeers();
-  Serial.printf("手动添加对端 IP=%s\n", ip.toString().c_str());
+  Serial.printf("手动添加对端 IP=%s MAC=%s\n", ip.toString().c_str(),
+                hasMac ? macToString(mac).c_str() : "未填（仍靠 ARP 广播）");
   return true;
 }
 
-// 修改某一格的对端 IP：先删掉旧 IP 的条目，再把新 IP 加为手动对端
-static bool setPeerIp(const String &oldStr, const String &newStr, String &err)
+static bool setPeerIp(const String &oldStr, const String &newStr, const String &macStr, String &err)
 {
   IPAddress newIp;
   if (!peerIpOk(newStr, newIp, err)) return false;
 
   IPAddress oldIp;
   bool hasOld = oldStr.length() > 0 && oldIp.fromString(oldStr);
-  if (hasOld && oldIp == newIp) return true;   // 没改动
-
-  if (hasOld) {
+  if (hasOld && oldIp != newIp) {
     portENTER_CRITICAL(&peerMux);
     for (int i = 0; i < MAX_PEERS; i++) {
       if (peers[i].used && peers[i].ip == oldIp) {
@@ -500,16 +876,18 @@ static bool setPeerIp(const String &oldStr, const String &newStr, String &err)
         peers[i].id = 0;
         peers[i].lastSeenMs = 0;
         peers[i].manual = false;
+        peers[i].paired = false;
+        memset(peers[i].mac, 0, 6);
         break;
       }
     }
     portEXIT_CRITICAL(&peerMux);
+    arpDelStatic(oldIp);
     peersDirty = true;
   }
-  return addManualPeer(newStr, err);
+  return addManualPeer(newStr, macStr, err);
 }
 
-// 恢复出厂：对端表（含手动添加的 IP）全部清空，并写回 Flash
 static void clearAllPeers()
 {
   portENTER_CRITICAL(&peerMux);
@@ -518,6 +896,8 @@ static void clearAllPeers()
     peers[i].id = 0;
     peers[i].lastSeenMs = 0;
     peers[i].manual = false;
+    peers[i].paired = false;
+    memset(peers[i].mac, 0, 6);
   }
   portEXIT_CRITICAL(&peerMux);
   peersDirty = true;
@@ -536,12 +916,15 @@ static bool removeManualPeer(const String &ipStr)
       peers[i].id = 0;
       peers[i].lastSeenMs = 0;
       peers[i].manual = false;
+      peers[i].paired = false;
+      memset(peers[i].mac, 0, 6);
       ok = true;
       break;
     }
   }
   portEXIT_CRITICAL(&peerMux);
   if (ok) {
+    arpDelStatic(ip);
     peersDirty = true;
     savePeers();
     Serial.printf("删除手动对端 IP=%s\n", ip.toString().c_str());
@@ -831,25 +1214,6 @@ void rebuildUdpChannel(const char *reason)
   }
 }
 
-// 发一轮「我来了」定向广播：本网段 x.x.x.255 连发 3 个心跳包。
-// 只在上电兜底重新发现时用；日常心跳不走广播。
-static void broadcastHello()
-{
-  uint32_t sb = (ipToU32(WiFi.localIP()) & 0xFFFFFF00UL) | 0xFFUL;
-  IPAddress bcIp((uint8_t)(sb >> 24), (uint8_t)(sb >> 16), (uint8_t)(sb >> 8), (uint8_t)(sb));
-  uint8_t okCount = 0;
-  for (uint8_t i = 0; i < 3; i++) {
-    if (udp.beginPacket(bcIp, AUDIO_PORT)) {
-      HelloPacket bp = { HELLO_MAGIC, AUDIO_VERSION, channel, myId };
-      udp.write((uint8_t *)&bp, sizeof(bp));
-      if (udp.endPacket() != 0) okCount++;
-    }
-    delay(50);
-  }
-  Serial.printf("广播报到：发出 %u/3，目标 %s，在线 %u\n",
-                (unsigned)okCount, bcIp.toString().c_str(), (unsigned)peerFreshCount());
-}
-
 // 网络：单任务独占一个 UDP socket，收包与发包不会互相踩内存。
 void netTask(void *arg)
 {
@@ -881,6 +1245,15 @@ void netTask(void *arg)
     uint8_t knownCount = peerSnapshot(known, false);
     uint32_t peerRef = g_peerSeenMs;   // 0 表示开机后从未收到过
     bool rxTimeout = knownCount > 0 && (millis() - peerRef > 30000);
+    if (rxTimeout) {
+      // 只有"包已经发得出去（ARP 解析成功）却收不到"才可能是 UDP socket 卡死，重建才有意义。
+      // ARP 都解析不出来 = 二层就不通，重建 socket 纯属空转，还会每 30 秒打断一次收包。
+      bool anyArpOk = false;
+      for (uint8_t i = 0; i < knownCount; i++) {
+        if (arpResolved(known[i].ip)) { anyArpOk = true; break; }
+      }
+      if (!anyArpOk) rxTimeout = false;
+    }
     if ((rxTimeout || txFailStreak >= 3) && millis() - lastHealMs > 30000) {
       lastHealMs = millis();
       rebuildUdpChannel(rxTimeout ? "30 秒未收到其他板任何包" : "UDP 连续 3 次发送失败");
@@ -888,8 +1261,8 @@ void netTask(void *arg)
       continue;
     }
 
-    // 心跳：只单播给已知对端（维持在线）。日常通讯不依赖广播——很多路由器会抑制/丢弃广播，
-    // 靠广播发现对端时灵时不灵。广播只在上电兜底时由 broadcastHello() 发出（见下方）。
+    // 心跳：只单播给已知对端（维持在线）。日常通讯完全不依赖广播；
+    // 对端发现只走 KEY1+KEY2 蓝牙配对或网页手动添加。
 
     static uint32_t lastHello = 0;
     if (millis() - lastHello >= 2000) {
@@ -922,37 +1295,26 @@ void netTask(void *arg)
       }
     }
 
-    // 手动广播：双键同按置位 manualBcastReq，这里在 netTask 的 udp 上下文里发，避免与心跳抢 socket
-    if (manualBcastReq) {
-      manualBcastReq = false;
-      broadcastHello();
-    }
-
-    // 上电发现策略：先靠对端表单播心跳互联；一旦收到任何对端（有在线对端），本次上电彻底不再广播。
-    // 满 60 秒仍无在线对端才兜底广播一次，最多 2 次（再隔 60 秒），之后停手，避免持续广播干扰路由器。
-    // 若两次都错过（对端晚上线），可双键同按手动广播，或在配网页手动填对端 IP。
-    static uint32_t helloStartMs = 0;     // 进入已连接心跳流程的时刻（兜底计时起点）
-    static uint8_t  bootBcastCount = 0;   // 已发兜底广播次数（最多 2）
-    static uint32_t lastBcastMs = 0;      // 上次兜底广播时刻
-    static bool     peerEverSeen = false; // 本次上电是否已单播互联成功
-    if (helloStartMs == 0) helloStartMs = millis();
-    if (peerFreshCount() > 0) peerEverSeen = true;
-    if (!peerEverSeen && bootBcastCount < 2 &&
-        (millis() - ((bootBcastCount == 0) ? helloStartMs : lastBcastMs) >= 60000)) {
-      broadcastHello();
-      bootBcastCount++;
-      lastBcastMs = millis();
-    }
+    // 对端发现只走 KEY1+KEY2 蓝牙配对或网页手动添加，不再发送广播报到。
+    // 静态 ARP 已在配对时写入，并在联网后与每 10 秒网络摘要中重新应用。
 
     // 每 10 秒：清理 5 分钟没有任何包的幽灵对端，并打印网络摘要，便于定位"收不到"的原因
     static uint32_t lastNetSummary = 0;
     if (millis() - lastNetSummary > 10000) {
       lastNetSummary = millis();
       peerExpire();
+      applyPairedArp();   // 定期重写静态 ARP，覆盖重连和对端换 IP 后的变化
       Serial.printf("网络摘要：在线 %u/表内 %u，最近收包 %ld ms 前，累计收包 %u\n",
                     (unsigned)peerFreshCount(), (unsigned)knownCount,
                     g_peerSeenMs ? (long)(millis() - g_peerSeenMs) : -1L,
                     (unsigned)rxAnyCount);
+      // 自检：网关的 ARP 必然已解析（否则前面那次 ping 根本发不出去）。
+      // 这里若显示"未解析"，说明是 arpResolved() 本身失效，而不是对端不可达。
+      if (knownCount > 0) {
+        Serial.printf("  ARP 自检：网关 %s %s\n",
+                      WiFi.gatewayIP().toString().c_str(),
+                      arpResolved(WiFi.gatewayIP()) ? "已解析（查表正常）" : "未解析（arpResolved 失效）");
+      }
       // 手动添加的对端一直带不出编号，就点名报一下：证明心跳发出去了，是对方没回
       for (uint8_t i = 0; i < knownCount; i++) {
         if (known[i].id == 0) {
@@ -963,9 +1325,10 @@ void netTask(void *arg)
       // 明确列出这 10 秒心跳到底发给了谁、成功几次、失败几次
       Serial.print("单播心跳目标：");
       for (uint8_t i = 0; i < knownCount; i++) {
-        Serial.printf("#%u %s@%s 成功%u/失败%u；", (unsigned)(i + 1),
+        Serial.printf("#%u %s@%s 成功%u/失败%u ARP=%s；", (unsigned)(i + 1),
                       known[i].id ? "对端" : "手动", known[i].ip.toString().c_str(),
-                      (unsigned)hbOk[i], (unsigned)hbFail[i]);
+                      (unsigned)hbOk[i], (unsigned)hbFail[i],
+                      arpResolved(known[i].ip) ? "已解析" : "未解析");
         hbOk[i] = 0;
         hbFail[i] = 0;
       }
@@ -1169,6 +1532,9 @@ input:focus,select:focus{outline:none;border-color:var(--c-primary-900);box-shad
 .btn--blue{background:#4C8DF6}
 .btn--blue:hover:enabled{background:#3D7DE0;box-shadow:0 4px 12px rgba(76,141,246,.28)}
 .btn--blue:active:enabled{background:#3A72CE;transform:translateY(0)}
+.btn--sky{background:#38BDF8}
+.btn--sky:hover:enabled{background:#0EA5E9;box-shadow:0 4px 12px rgba(56,189,248,.32)}
+.btn--sky:active:enabled{background:#0284C7;transform:translateY(0)}
 .foot{text-align:center;margin-top:18px;color:var(--c-text-3);font-size:12px}
 .scan-box{margin-bottom:14px;border:1px dashed var(--c-line-strong);border-radius:10px;padding:10px;background:var(--c-fill-soft)}
 .scan-list{max-height:170px;overflow-y:auto;margin-top:8px;display:flex;flex-direction:column;gap:4px}
@@ -1188,7 +1554,7 @@ input:focus,select:focus{outline:none;border-color:var(--c-primary-900);box-shad
   <div class="card-bar"></div>
   <div class="card-bd">
     <h2>局域网IP对讲机配网</h2>
-    <div class="sub">短按 <b>KEY1</b>：连续发送 6 秒，到点自动停，再按一次重新计时；长按 <b>KEY1</b> 五秒：进入配网；长按 <b>KEY1</b> 十秒：恢复出厂设置并重启（WiFi、频道、本机编号、对端表全部清除）。<br>按住 <b>KEY2</b>：说话，松开立即停止。<br>LED状态：慢闪=配网/未联网，常亮=联网成功/待机，快闪=正在发送/正在接收。</div>
+    <div class="sub">短按 <b>KEY1</b>：连续发送 6 秒，到点自动停，再按一次重新计时；长按 <b>KEY1</b> 五秒：进入配网；长按 <b>KEY1</b> 十秒：恢复出厂设置并重启（WiFi、频道、本机编号、对端表全部清除）。<br>按住 <b>KEY2</b>：说话，松开立即停止；同时按住 <b>KEY1+KEY2</b>：蓝牙配对。<br>LED状态：慢闪=配网/未联网，常亮=联网成功/待机，快闪=正在发送/正在接收/蓝牙配对。</div>
     <div class="scan-box">
       <button class="btn btn--sm" id="scanBtn" onclick="doScan()">扫描附近 WiFi</button>
       <div class="scan-list" id="scanList"><div class="scan-empty">点击上方按钮扫描，点击列表项可自动填入</div></div>
@@ -1225,7 +1591,7 @@ input:focus,select:focus{outline:none;border-color:var(--c-primary-900);box-shad
     </div>
     <button class="btn btn--blue" id="saveBtn" disabled>保存并重启</button>
     <button class="btn btn--danger" id="exitBtn" style="margin-top:10px">退出配网模式</button>
-    <button class="btn btn--blue" id="peerBtn" style="margin-top:10px">对端配置（备用）</button>
+    <button class="btn btn--sky" id="peerBtn" style="margin-top:10px">对端配置（备用）</button>
     <div class="foot">Mtools.taobao.com</div>
   </div>
 </div>
@@ -1320,7 +1686,7 @@ loadCfg();
 </html>
 )HTML";
 
-/* ========================= 对端配置页（自动发现失败时的备用方案） ========================= */
+/* ========================= 对端配置页（蓝牙配对与手动备用方案） ========================= */
 const char *htmlPeers = R"HTML(
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -1336,22 +1702,21 @@ body{background:var(--c-bg);min-height:100vh;padding:18px 14px 40px;color:var(--
 .card{max-width:460px;margin:0 auto;background:var(--c-panel);border:1px solid var(--c-line);border-radius:var(--r);overflow:hidden;box-shadow:0 2px 6px rgba(20,28,44,.04)}
 .bar{height:4px;background:linear-gradient(90deg,#B30008,#E01B1B)}
 .bd{padding:20px}
-h2{font-size:19px;color:var(--c-text-1);text-align:center;margin-bottom:4px}
-.sub{text-align:center;font-size:12px;color:var(--c-text-3);margin-bottom:14px}
+h2{font-size:19px;color:var(--c-text-1);text-align:center;margin-bottom:14px}
 .row{display:flex;justify-content:space-between;align-items:center;font-size:13px;padding:9px 12px;border:1px solid var(--c-line);border-radius:8px;margin-bottom:8px;background:#fff}
 .row b{color:var(--c-text-1);font-variant-numeric:tabular-nums}
-.on{color:var(--c-ok);font-weight:600}
 .off{color:var(--c-text-3)}
 .hint{padding:11px 12px;border-radius:10px;background:#FDF2F2;border:1px solid #F6D5D5;font-size:12px;line-height:1.85;color:var(--c-text-2);margin-bottom:14px}
 .hint b{color:var(--c-red)}
+.hint b.blue{color:#4C8DF6}
+.manual-add{color:#4C8DF6;font-weight:700;text-align:center}
 .sec{font-size:13px;font-weight:700;color:var(--c-text-1);margin:16px 0 8px}
-input{width:100%;height:38px;padding:0 12px;border:1px solid var(--c-line);border-radius:8px;font-size:14px;color:var(--c-text-1);background:#fff}
-input:focus{outline:none;border-color:var(--c-red);box-shadow:0 0 0 3px rgba(224,27,27,.14)}
-.btn{display:flex;align-items:center;justify-content:center;height:40px;width:100%;border:1px solid transparent;border-radius:7px;font-size:14px;font-weight:600;color:#fff;background:var(--c-red);cursor:pointer;margin-top:10px}
-.btn.blue{background:#4C8DF6}
-.del{background:none;border:none;color:var(--c-err);font-size:12px;cursor:pointer;padding:0 4px;margin-left:6px}
+.btn{display:flex;align-items:center;justify-content:center;height:40px;width:100%;border:1px solid transparent;border-radius:7px;font-size:14px;font-weight:600;color:#fff;background:#4C8DF6;cursor:pointer;margin-top:10px}
 .add{background:#fff;border:1px solid var(--c-line);border-radius:6px;color:#4C8DF6;font-size:12px;font-weight:600;padding:5px 12px;cursor:pointer}
 .add:hover{border-color:#4C8DF6}
+.peer-row{justify-content:flex-start}
+.peer-detail{margin-left:34px;line-height:1.55}
+.peer-row .add{margin-left:auto}
 .empty{font-size:12px;color:var(--c-text-3);padding:6px 2px}
 .foot{text-align:center;margin-top:16px;color:var(--c-text-3);font-size:12px}
 </style>
@@ -1359,18 +1724,19 @@ input:focus{outline:none;border-color:var(--c-red);box-shadow:0 0 0 3px rgba(224
 <body>
 <div class="card"><div class="bar"></div><div class="bd">
 <h2>对端配置（备用）</h2>
-<div class="sub">同频道最多 6 台（含本机），下面 5 行就是其他 5 台的位置</div>
 <div class="hint">
-自动扫到的设备会自动占位，<b>添加成功的设备一目了然</b>。<br>
-只有某一格显示“未添加”、而对方确实在线（自动扫描通讯不了）时，才需要手动填它的 IP：<br>
-登录路由器管理页面 → 打开“设备列表 / 已连接设备” → 找到对端对讲机（名字通常是 ESP32-xxxx）→ 记下 IP。
-<b>建议在路由器里把它绑定为固定 IP</b>，否则对端重启换 IP 后还会失联。
+<b>蓝牙配对方法</b>：60秒内分别按下两块板子的 <b class="blue">KEY1 + KEY2</b> 组合键，LED 快闪表示正在配对，配好的设备自动出现在下面，配一次永久记住。
+<div class="manual-add">配对时各板子距离太远才需要手动添加</div>
+<b>MAC 必须填</b>：填了才会把 IP 和 MAC 绑定写死，和按双键蓝牙配对的效果完全一样；留空等于没配。<br>
+<b>两台板都要填对端</b>（A 里填 B，B 里也要填 A），只填一边只能单向通。<br>
+<b>建议在路由器里把它绑定为固定 IP</b>，否则对端重启换 IP 后会失联，得重新配对。
 </div>
 <div class="row"><span>本机 IP</span><b id="myIp">-</b></div>
+<div class="row"><span>本机 MAC</span><b id="myMac">-</b></div>
 <div class="row"><span>本机编号 / 频道</span><b id="myId">-</b></div>
 <div class="sec">同频道的其他设备</div>
 <div id="slotList"><div class="empty">读取中…</div></div>
-<button class="btn blue" onclick="location.href='/'">返回配网页面</button>
+<button class="btn" onclick="location.href='/'">返回配网页面</button>
 <div class="foot">Mtools.taobao.com</div>
 </div></div>
 <script>
@@ -1380,6 +1746,7 @@ const loadPeersPage = async () => {
   try{
     const d = await (await fetch('/peerdata')).json();
     document.getElementById('myIp').textContent = d.ip || '-';
+    document.getElementById('myMac').textContent = d.mymac || '-';
     document.getElementById('myId').textContent = (d.id || '-') + ' / CH' + (d.ch || 1);
     const ps = (d.peers || []).slice(0, 5);
     let html = '';
@@ -1387,8 +1754,9 @@ const loadPeersPage = async () => {
       const n = (i + 1) + '#';
       if (i < ps.length) {
         const x = ps[i];
-        html += '<div class="row"><span><b>' + n + '</b> ' + esc(nameOf(x)) + ' · ' + esc(x.ip) + '</span>' +
-                '<button class="add" data-ip="' + esc(x.ip) + '">修改</button></div>';
+        const mt = '<br><span class="off">MAC · ' + (x.mac ? esc(x.mac) : '未填') + '</span>';
+        html += '<div class="row peer-row"><b>' + n + '</b><span class="peer-detail">' + esc(nameOf(x)) + ' · ' + esc(x.ip) + mt + '</span>' +
+                '<button class="add" data-ip="' + esc(x.ip) + '" data-mac="' + esc(x.mac || '') + '">修改</button></div>';
       } else {
         html += '<div class="row"><span><b>' + n + '</b> <span class="off">未添加</span></span>' +
                 '<button class="add">添加</button></div>';
@@ -1397,26 +1765,35 @@ const loadPeersPage = async () => {
     document.getElementById('slotList').innerHTML = html;
     document.querySelectorAll('.add').forEach(b => {
       const ip = b.getAttribute('data-ip');
-      b.onclick = ip ? (() => doEdit(ip)) : (() => doAdd());
+      const mac = b.getAttribute('data-mac') || '';
+      b.onclick = ip ? (() => doEdit(ip, mac)) : (() => doAdd());
     });
   }catch(e){}
 };
 const doAdd = async () => {
-  let ip = prompt('输入对端对讲机的 IP\n（可在路由器设备列表里查到，建议在路由器里绑定为固定 IP）');
+  let ip = prompt('第 1 步：输入对端对讲机的 IP\n（在对端那块板的本页面上看「本机 IP」，也可以去路由器设备列表里查）');
   if (!ip) return;
   ip = ip.trim();
   if (!ip) return;
-  const r = await (await fetch('/peeradd?ip=' + encodeURIComponent(ip), {method:'POST'})).json();
+  let mac = prompt('第 2 步：输入对端对讲机的 MAC（必须填）\n　　　格式 A0:B1:C2:D3:E4:F5', '');
+  if (mac === null) return;
+  mac = mac.trim();
+  const r = await (await fetch('/peeradd?ip=' + encodeURIComponent(ip) + '&mac=' + encodeURIComponent(mac),
+                              {method:'POST'})).json();
   if (!r.ok) { alert(r.msg || '添加失败'); return; }
   loadPeersPage();
 };
-const doEdit = async oldIp => {
+const doEdit = async (oldIp, oldMac) => {
   let ip = prompt('修改对端 IP（原来的 ' + oldIp + '）', oldIp);
   if (ip === null) return;
   ip = ip.trim();
-  if (!ip || ip === oldIp) return;
-  const r = await (await fetch('/peerset?old=' + encodeURIComponent(oldIp) + '&new=' + encodeURIComponent(ip),
-                              {method:'POST'})).json();
+  if (!ip) return;
+  let mac = prompt('修改对端 MAC（原来的 ' + (oldMac || '未填') + '）\n格式 A0:B1:C2:D3:E4:F5，不能留空（留空等于没配）\n在对端板的本页面上看「本机 MAC」那一行', oldMac || '');
+  if (mac === null) return;
+  mac = mac.trim();
+  if (ip === oldIp && mac === oldMac) return;
+  const r = await (await fetch('/peerset?old=' + encodeURIComponent(oldIp) + '&new=' + encodeURIComponent(ip) +
+                              '&mac=' + encodeURIComponent(mac), {method:'POST'})).json();
   if (!r.ok) { alert(r.msg || '修改失败'); return; }
   loadPeersPage();
 };
@@ -1614,13 +1991,19 @@ void handlePeerData()
   for (uint8_t i = 0; i < n && cnt < 5; i++) {
     char pid[8];
     snprintf(pid, sizeof(pid), "%04X", (unsigned)snap[i].id);
+    bool hasMac = (snap[i].mac[0] | snap[i].mac[1] | snap[i].mac[2] |
+                   snap[i].mac[3] | snap[i].mac[4] | snap[i].mac[5]) != 0;
     if (cnt++) peersJson += ",";
-    peersJson += "{\"ip\":\"" + snap[i].ip.toString() + "\",\"id\":\"" + pid + "\"}";
+    peersJson += "{\"ip\":\"" + snap[i].ip.toString() + "\",\"id\":\"" + pid + "\"";
+    peersJson += ",\"mac\":\"" + (hasMac ? macToString(snap[i].mac) : String("")) + "\"}";
   }
 
   String out = "{\"ok\":true,\"ip\":\"" + myIpText + "\"";
   out += ",\"id\":\"" + String(idbuf) + "\"";
   out += ",\"ch\":" + String(channel);
+  uint8_t mymac[6] = {0};
+  WiFi.macAddress(mymac);
+  out += ",\"mymac\":\"" + macToString(mymac) + "\"";
   out += ",\"peers\":[" + peersJson + "]}";
   sendNoCache("application/json", out);
 }
@@ -1628,9 +2011,11 @@ void handlePeerData()
 void handlePeerAdd()
 {
   String ip = webServer.arg("ip");
+  String mac = webServer.arg("mac");
   ip.trim();
+  mac.trim();
   String err;
-  bool ok = addManualPeer(ip, err);
+  bool ok = addManualPeer(ip, mac, err);
   if (ok) {
     webServer.send(200, "application/json", "{\"ok\":true}");
   } else {
@@ -1651,10 +2036,12 @@ void handlePeerSet()
 {
   String oldIp = webServer.arg("old");
   String newIp = webServer.arg("new");
+  String mac = webServer.arg("mac");
   oldIp.trim();
   newIp.trim();
+  mac.trim();
   String err;
-  bool ok = setPeerIp(oldIp, newIp, err);
+  bool ok = setPeerIp(oldIp, newIp, mac, err);
   if (ok) {
     webServer.send(200, "application/json", "{\"ok\":true}");
   } else {
@@ -1808,7 +2195,9 @@ void onWifiConnected()
   Serial.printf("SSID=%s BSSID=%s MAC=%s 网关=%s RSSI=%d\n",
                 WiFi.SSID().c_str(), WiFi.BSSIDstr().c_str(), WiFi.macAddress().c_str(),
                 WiFi.gatewayIP().toString().c_str(), (int)WiFi.RSSI());
-  arpRefresh();  // 主动发 Gratuitous ARP，告诉路由器我在这里，避免 ARP 表过期
+  arpRefresh();            // ping 对端 IP，强制 lwIP 立刻发 ARP 请求
+  sendGratuitousArp();     // 免费 ARP：告诉路由器「我在这个端口」，顺手纠正错乱的桥表项
+  applyPairedArp();        // 配对记下的 MAC 直接写死静态 ARP，重启/重连后不用再配对
   // 记住这次拿到的 IP：配网模式（已断开路由器）时页面显示这个，而不是热点 192.168.4.1
   lastStaIp = ipToU32(WiFi.localIP());
   prefs.putUInt("lastip", lastStaIp);
@@ -1852,6 +2241,7 @@ void startAP()
   isAPMode = true;
   wifiConnecting = false;
   wifiFailCount = 0;
+  stopPairing("进入配网");   // 配网时停止 BLE 广播/扫描，LED 恢复配网慢闪
   scanRunning = false;
   scanReady = false;
   scanCount = 0;
@@ -2042,13 +2432,13 @@ void updatePtt()
     Serial.println(k2Stable ? "KEY2 按住：发送" : "KEY2 松开：停止");
   }
 
-  // 双键同按 = 手动广播报到：只置标志由 netTask 发；期间屏蔽说话/配网/恢复出厂，全松开才复位
+  // KEY1+KEY2 同按 = 蓝牙配对：打开 60 秒 BLE 窗口，LED 快闪；
+  // 期间屏蔽说话/配网/恢复出厂，两个键全部松开才允许再次触发。
   static bool bothActive = false;
   if (!bothActive && k1Stable && k2Stable) {
     bothActive = true;
-    manualBcastReq = true;
     g_k1TalkUntil = 0;                 // 取消 KEY1 可能已开启的发送窗口
-    Serial.println("双键同按：手动广播报到（我来了）");
+    startPairing();
   }
   if (bothActive && !k1Stable && !k2Stable) bothActive = false;
 
@@ -2133,10 +2523,14 @@ void ledBlinkFast()
   }
 }
 
-// 未联网/配网：慢闪；收发语音：快闪；已联网待机：常亮
-// 连接过程是阻塞等待，所以连接循环里也要调用 ledBlinkSlow()
+// 蓝牙配对：LED 快闪；未联网/配网：慢闪；收发语音：快闪；已联网待机：常亮
+// 配对判断放在最前，不依赖屏幕提示也能明确看到 KEY1+KEY2 已触发。
 void updateLed()
 {
+  if (pairingActive) {
+    ledBlinkFast();
+    return;
+  }
   if (isAPMode || WiFi.status() != WL_CONNECTED || !wifiLinkVerified) {
     ledBlinkSlow();
     return;
@@ -2198,6 +2592,7 @@ void setup()
 void loop()
 {
   updatePtt();
+  pairTick();     // 配对窗口到点自动停 BLE、应用静态 ARP 并保存对端
 
   if (triggerSTA) {
     if (millis() - staDelayTimer > 300) {
