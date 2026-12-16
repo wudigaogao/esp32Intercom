@@ -1,9 +1,10 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.42   （2026-12-16）配网页面「对端配置（备用）」按钮改为天蓝色。
-        v1.41：KEY1+KEY2 组合键由广播报到改为 60 秒 BLE 配对，交换 ID/IP/MAC 并写入
-        静态 ARP，配对结果存 Flash；删除无效的广播报到、周期免费 ARP 和二层黑洞提示。
-        v1.40：修正自愈误触发，ARP 未解析时不再每 30 秒重建 UDP。
+  当前版本：v1.47   （2026-12-16）修复开机反复崩溃 + 配网白屏：蓝牙常驻挤爆无 PSRAM 的堆，
+        导致 ping 任务创建失败触发 abort、配网时堆只剩 ~15KB 发不出页面。
+        现：堆过低时跳过 ping；进配网模式释放蓝牙腾出堆，下次配对自动重载。
+        v1.46：配网页改由 send_P 直接从 Flash 发送，不复制成堆 String。
+        v1.45：①蓝牙改到开机初始化；②对端静默超 2 分钟撤回静态 ARP。
         （改版本号时此处与下方 FW_VERSION 一起改；这里只保留最近 3 条记录）
 
   硬件：
@@ -27,7 +28,8 @@
        按住 KEY2 说话，松开立即停止；同时按住 KEY1+KEY2 启动蓝牙配对。
     5. 蓝牙配对：两块板分别按 KEY1+KEY2，60 秒内通过 BLE 交换 ID/IP/MAC，
        然后写死静态 ARP，之后直接单播，不再依赖广播发现。配对结果存 Flash，
-       配一次即可；配对期间 LED 以 100ms 间隔快闪，60 秒到点自动关闭蓝牙。
+       配一次即可；配对期间 LED 以 100ms 间隔快闪，60 秒到点自动停止广播
+       （蓝牙保持初始化，下次再按双键立刻可用，不用重新初始化）。
        按键不便操作时，也可在网页「对端配置（备用）」里手动填写对端 IP + MAC。
 
   编译：
@@ -56,7 +58,7 @@
 #include <BLEAdvertising.h>
 #include <BLEScan.h>
 
-#define FW_VERSION "v1.42"
+#define FW_VERSION "v1.47"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -121,6 +123,8 @@ void savePeers();   // pairTick() 在它定义之前就要用
 // 否则 lwIP 只会被动等心跳触发 ARP 解析，而 ARP 重传节奏是 3→6→12→每分钟一次——
 // 多台设备同时断电重启时，双方 ARP 表全空，心跳会丢几十秒到几分钟才碰巧"撞"上。
 void arpRefresh() {
+  // 堆太低时 ping 任务创建会失败并触发 abort，直接跳过预热；心跳会兜底慢慢解析 ARP。
+  if (ESP.getFreeHeap() < 36000) return;
   uint32_t gw = (uint32_t)WiFi.gatewayIP();
   if (gw && gw != 0xFFFFFFFF) {
     esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
@@ -436,7 +440,7 @@ static volatile uint8_t  pairFound     = 0;       // 本次配对新记下的对
 static volatile uint16_t pairAdvSeen   = 0;       // 本次配对收到的广播条数（诊断用）
 static bool  bleReady    = false;                 // BLE 协议栈是否已初始化
 static bool  pairAdvOn   = false;                 // 当前是否正在广播
-static bool  pairTaskUp  = false;                 // 扫描任务是否已创建
+static bool  pairTaskUp  = false;                 // 扫描任务是否已创建（建好后常驻，不再退出）
 
 // 写死一条静态 ARP：ip → mac。必须在 lwIP 核心锁里改 ARP 表。
 static void arpAddStatic(const IPAddress &ip, const uint8_t *mac)
@@ -460,14 +464,27 @@ static void arpAddStatic(const IPAddress &ip, const uint8_t *mac)
 #endif
 }
 
+static void arpDelStatic(const IPAddress &ip);   // 定义在下面，先声明
+
 // 把对端表里所有已知 MAC 重新写成静态 ARP，开机/重连后不用再配对。
+// 但"曾经收到过、现在已静默超过 2 分钟"的对端一律不写，并把旧静态项撤掉：
+// 静态 ARP 永不过期，一旦它指向的是对端换 IP 前的旧地址（或旧 MAC），本机会一直把包
+// 发进黑洞——这正是「列表里明明有 IP 和 MAC，却怎么都连不上」的典型原因。
 static void applyPairedArp()
 {
   PeerEntry snap[MAX_PEERS];
   uint8_t n = peerSnapshot(snap, false);
+  uint32_t now = millis();
   for (uint8_t i = 0; i < n; i++) {
     if (!(snap[i].mac[0] | snap[i].mac[1] | snap[i].mac[2] |
           snap[i].mac[3] | snap[i].mac[4] | snap[i].mac[5])) continue;
+    // 上电头 5 分钟仍没收到过它的包，同样视为可疑（静态项可能是配对那天的旧地址）
+    bool silent = snap[i].lastSeenMs ? ((now - snap[i].lastSeenMs) > 120000UL)
+                                     : (now > 300000UL);
+    if (silent) {
+      arpDelStatic(snap[i].ip);   // 撤掉可疑静态项，交回动态 ARP 重新解析
+      continue;
+    }
     arpAddStatic(snap[i].ip, snap[i].mac);
   }
 }
@@ -556,12 +573,18 @@ public:
   }
 };
 
-// 配对窗口内反复扫描 2 秒；窗口关闭后彻底释放蓝牙，再退出任务。
+// 扫描任务：创建后常驻，只在配对窗口内做「扫 2 秒 → 清结果」，窗口外空转等待。
+// 关键改动（v1.44）：窗口结束后不再 BLEDevice::deinit()。原版 ESP32 没有 PSRAM，
+// 反复 init/deinit 蓝牙很容易第二次就初始化失败，现象就是「第一次能配对，之后按双键毫无反应」。
 static void pairBleTask(void *arg)
 {
-  BLEScan *scan = BLEDevice::getScan();
-  while (pairingActive) {
-    scan->start(2, false);
+  for (;;) {
+    if (!pairingActive) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    BLEScan *scan = BLEDevice::getScan();
+    scan->start(2, false);   // 阻塞扫 2 秒（回调在扫描过程中就记下对端了）
     scan->clearResults();
     static uint32_t lastProgress = 0;
     if (millis() - lastProgress >= 10000) {
@@ -570,12 +593,6 @@ static void pairBleTask(void *arg)
                     (unsigned)pairAdvSeen, (unsigned)pairFound);
     }
   }
-  BLEDevice::deinit(true);
-  bleReady = false;
-  pairAdvOn = false;
-  pairTaskUp = false;
-  Serial.println("蓝牙已关闭（配对结束后不再占用射频）");
-  vTaskDelete(NULL);
 }
 
 // 打开配对窗口：BLE 广播本机 ID/IP/MAC，同时扫描其他对讲机。
@@ -590,24 +607,29 @@ static void startPairing()
     Serial.println("蓝牙配对：已续期 60 秒");
     return;
   }
-  if (pairTaskUp) {
-    Serial.println("上一次配对正在关闭蓝牙，稍等 1-2 秒再按 KEY1+KEY2");
-    return;
-  }
-
   pairFound = 0;
   pairAdvSeen = 0;
-  pairEndMs = millis() + PAIR_WINDOW_MS;
-  pairingActive = true;
 
+  // 蓝牙只初始化一次，成功后常驻不释放（见 pairBleTask 顶部说明）。
+  // 这样第二次、第三次按双键都是直接开广播，不会再卡在"上一次还在关蓝牙"或初始化失败上。
   if (!bleReady) {
-    if (!BLEDevice::init("IP-Intercom")) {
-      Serial.println("蓝牙初始化失败（内存不足？），本次配对取消");
-      pairingActive = false;
+    uint32_t heapBefore = ESP.getFreeHeap();
+    bool ok = BLEDevice::init("IP-Intercom");
+    if (!ok) {
+      Serial.printf("蓝牙初始化失败（空闲堆 %u 字节），200ms 后重试\n", (unsigned)heapBefore);
+      delay(200);
+      ok = BLEDevice::init("IP-Intercom");
+    }
+    if (!ok) {
+      Serial.printf("蓝牙初始化仍失败（空闲堆 %u 字节），本次配对取消\n", (unsigned)ESP.getFreeHeap());
       return;
     }
     bleReady = true;
+    Serial.printf("蓝牙已初始化并常驻（空闲堆 %u 字节）\n", (unsigned)ESP.getFreeHeap());
   }
+
+  pairEndMs = millis() + PAIR_WINDOW_MS;
+  pairingActive = true;
 
   PairPayload pp;
   pp.magic = PAIR_MAGIC;
@@ -636,7 +658,20 @@ static void startPairing()
   scan->setWindow(80);
   if (!pairTaskUp) {
     pairTaskUp = true;
-    xTaskCreatePinnedToCore(pairBleTask, "pair", 4096, nullptr, 2, nullptr, 0);
+    if (xTaskCreatePinnedToCore(pairBleTask, "pair", 4096, nullptr, 2, nullptr, 0) != pdPASS) {
+      // 任务建不起来（内存不足）：停广播、关窗口，下次按双键再建一次；
+      // 蓝牙本身保留着，不用再走一遍容易失败的 init。
+      pairTaskUp = false;
+      if (pairAdvOn) {
+        BLEAdvertising *p = BLEDevice::getAdvertising();
+        if (p) p->stop();
+        pairAdvOn = false;
+      }
+      pairingActive = false;
+      Serial.printf("配对扫描任务创建失败（空闲堆 %u 字节），本次配对取消\n",
+                    (unsigned)ESP.getFreeHeap());
+      return;
+    }
   }
 
   Serial.printf("蓝牙配对：开始 %u 秒（CH%u ID=%04X IP=%s MAC=%s）→ 另一块板也按 KEY1+KEY2\n",
@@ -647,7 +682,7 @@ static void startPairing()
 static void stopPairing(const char *why)
 {
   if (!pairingActive) return;
-  // 先停广播再清窗口标志，避免扫描任务 deinit 与广播操作并发。
+  // 先停广播再清窗口标志：扫描任务看到标志变 false 就停止扫描并空转，蓝牙保持初始化。
   if (pairAdvOn) {
     BLEAdvertising *pAdv = BLEDevice::getAdvertising();
     if (pAdv) pAdv->stop();
@@ -1332,6 +1367,25 @@ void netTask(void *arg)
         hbOk[i] = 0;
         hbFail[i] = 0;
       }
+      // 已配对（带 MAC）的对端一直没回应时，把最可能的三个原因直接点出来，省得盲猜
+      static uint32_t lastSilentHint = 0;
+      if (knownCount > 0 && millis() - lastSilentHint > 60000) {
+        for (uint8_t i = 0; i < knownCount; i++) {
+          bool hasMac = (known[i].mac[0] | known[i].mac[1] | known[i].mac[2] |
+                         known[i].mac[3] | known[i].mac[4] | known[i].mac[5]) != 0;
+          if (!hasMac) continue;
+          bool silent = known[i].lastSeenMs ? ((millis() - known[i].lastSeenMs) > 60000)
+                                            : (millis() > 120000UL);
+          if (!silent) continue;
+          lastSilentHint = millis();
+          Serial.printf("对端 %04X(%s) 已静默 %lu 秒：①双方频道是否相同（本机 CH%u）"
+                        "②对端是否换了 IP（DHCP 换 IP 必须重新配对）③可疑静态 ARP 已撤回、改用动态 ARP\n",
+                        (unsigned)known[i].id, known[i].ip.toString().c_str(),
+                        known[i].lastSeenMs ? (unsigned long)((millis() - known[i].lastSeenMs) / 1000) : 99999ul,
+                        (unsigned)channel);
+          break;
+        }
+      }
       Serial.println(knownCount ? "" : "无（表里没有对端）");
     }
 
@@ -1855,6 +1909,17 @@ void sendNoCache(const String &type, const String &body)
   webServer.send(200, type, body);
 }
 
+// 直接从 Flash 发送大页面（配网页/对端页），不复制到堆上。
+// 原版 ESP32 没有 PSRAM，蓝牙常驻后堆紧张：webServer.send 会先把整个页面（~11KB）
+// 复制成 String，连续内存分配失败时响应体为空 → 浏览器白屏。send_P 只读 Flash，不占堆。
+void sendNoCache_P(const char *type, const char *body)
+{
+  webServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  webServer.sendHeader("Pragma", "no-cache");
+  webServer.sendHeader("Expires", "0");
+  webServer.send_P(200, type, body);
+}
+
 String jsonEscape(const String &s)
 {
   String out;
@@ -1872,7 +1937,8 @@ String jsonEscape(const String &s)
 
 void handleRoot()
 {
-  sendNoCache("text/html", htmlConfig);
+  Serial.printf("提供配网页：空闲堆 %u 字节\n", (unsigned)ESP.getFreeHeap());
+  sendNoCache_P("text/html", htmlConfig);
 }
 
 void handleGetConfig()
@@ -1966,7 +2032,7 @@ void handleScanResult()
 
 void handlePeersPage()
 {
-  sendNoCache("text/html", htmlPeers);
+  sendNoCache_P("text/html", htmlPeers);
 }
 
 void handlePeerData()
@@ -2142,6 +2208,12 @@ void onPingEnd(esp_ping_handle_t hdl, void *args)
 bool probeGateway()
 {
   if (WiFi.status() != WL_CONNECTED) return false;
+  // 堆太低时 esp_ping 内部建任务会失败，进而触发 FreeRTOS malloc 失败钩子 → abort() 重启。
+  // 这里宁可跳过探测、按“已连上即链路可用”处理，也不能让板子崩溃。
+  if (ESP.getFreeHeap() < 36000) {
+    Serial.printf("空闲堆 %u 过低，跳过网关 ping（按链路可用处理）\n", (unsigned)ESP.getFreeHeap());
+    return true;
+  }
   WiFi.setSleep(false);  // 探测前先关闭省电，避免首包被 DTIM 缓存而误判
   uint32_t gateway = (uint32_t)WiFi.gatewayIP();
   if (gateway == 0 || gateway == 0xFFFFFFFF) return false;
@@ -2242,6 +2314,14 @@ void startAP()
   wifiConnecting = false;
   wifiFailCount = 0;
   stopPairing("进入配网");   // 配网时停止 BLE 广播/扫描，LED 恢复配网慢闪
+  // 配网模式不能配对（startPairing 会拒绝 isAPMode），把蓝牙释放掉腾出约 70KB 堆，
+  // 否则原版无 PSRAM 堆只剩 ~15KB，11KB 配网页发不出去 → 浏览器白屏。
+  // 下次联网后按双键，startPairing 会自动重新初始化蓝牙并常驻。
+  if (bleReady) {
+    BLEDevice::deinit(true);
+    bleReady = false;
+    Serial.printf("配网模式已释放蓝牙（空闲堆 %u 字节）\n", (unsigned)ESP.getFreeHeap());
+  }
   scanRunning = false;
   scanReady = false;
   scanCount = 0;
@@ -2559,6 +2639,17 @@ void setup()
 
   prefs.begin("intercom", false);
   loadConfig();
+
+  // 蓝牙在开机就初始化好：此时堆最完整，几乎不会失败。
+  // 原先要等第一次按双键才 init，堆已被音频缓冲/网页请求切碎，第二次按双键就可能
+  // 初始化失败，表现为"按了双键没任何反应"。现在只初始化这一次，之后一直常驻。
+  if (BLEDevice::init("IP-Intercom")) {
+    bleReady = true;
+    Serial.printf("蓝牙已初始化并常驻（空闲堆 %u 字节）\n", (unsigned)ESP.getFreeHeap());
+  } else {
+    Serial.printf("蓝牙开机初始化失败（空闲堆 %u 字节），按双键时会再试一次\n",
+                  (unsigned)ESP.getFreeHeap());
+  }
 
   txStream = xStreamBufferCreate(AUDIO_FRAME_BYTES * AUDIO_QUEUE_FRAMES, AUDIO_FRAME_BYTES);
   rxStream = xStreamBufferCreate(AUDIO_FRAME_BYTES * AUDIO_QUEUE_FRAMES, AUDIO_FRAME_BYTES);
