@@ -1,10 +1,10 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.47   （2026-12-16）修复开机反复崩溃 + 配网白屏：蓝牙常驻挤爆无 PSRAM 的堆，
-        导致 ping 任务创建失败触发 abort、配网时堆只剩 ~15KB 发不出页面。
-        现：堆过低时跳过 ping；进配网模式释放蓝牙腾出堆，下次配对自动重载。
+  当前版本：v1.48   （2026-12-16）本机 ID 不再随机重生：NVS 里没有时按 WiFi MAC 派生，断电/掉配置后
+        ID 也保持不变；且不再"ID 相同就一律当自己的回声丢弃"（改按来源 IP 判断），
+        两台板 ID 万一撞车也能正常互认。串口新增「对端编号变化」提示。
+        v1.47 修复开机反复崩溃 + 配网白屏：堆过低时跳过 ping；进配网模式释放蓝牙腾出堆。
         v1.46：配网页改由 send_P 直接从 Flash 发送，不复制成堆 String。
-        v1.45：①蓝牙改到开机初始化；②对端静默超 2 分钟撤回静态 ARP。
         （改版本号时此处与下方 FW_VERSION 一起改；这里只保留最近 3 条记录）
 
   硬件：
@@ -19,7 +19,7 @@
        以后加 AEC 做全双工不需要推翻现有音频通路。
     2. 音频格式 16kHz / 16bit / 单声道，每包 20ms（320 采样，640 字节）。
        一对多：向已知对端逐个单播（该路由器会周期拦截广播，广播不能用于语音）；
-       包内带频道号和发送方 ID，接收端按频道过滤、按 ID 丢弃自己的回声、按序号去重。
+       包内带频道号和发送方 ID，接收端按频道过滤、按来源 IP + ID 丢弃自己的回声、按序号去重。
        半双工由“信道忙”仲裁：300ms 内收到别人的音频就不发声，别人一开口本机自动让线。
     3. 配网页面沿用 esp32Relay16Gao 的配网控制台：WiFi 扫描、已存密码星号占位、
        空密码保留原值、保存并重启。本板未引出 IO0，改为长按 KEY1 五秒进配网。
@@ -49,6 +49,7 @@
 #include <freertos/task.h>
 #include <freertos/stream_buffer.h>
 #include "esp_arduino_version.h"
+#include "esp_mac.h"          // esp_read_mac：不初始化 WiFi 也能读 eFuse 里的 MAC，用来派生稳定 ID
 #include "ping/ping_sock.h"
 #include "lwip/etharp.h"      // etharp_find_addr：直接查本机 ARP 表，判断对端 MAC 是否已解析
 #include "lwip/netif.h"
@@ -58,7 +59,7 @@
 #include <BLEAdvertising.h>
 #include <BLEScan.h>
 
-#define FW_VERSION "v1.47"
+#define FW_VERSION "v1.48"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -230,7 +231,7 @@ String cfgSSID;
 String cfgPWD;
 uint8_t cfgWifiRetry = 3;
 uint8_t  channel = 1;      // 对讲频道 1~99，同频道互通
-uint16_t myId = 0;         // 本机唯一 ID（首次开机随机生成并存入 Flash），无需人工设置
+uint16_t myId = 0;         // 本机唯一 ID（存 Flash；Flash 里没有时由 WiFi MAC 派生，永远不变）
 
 uint32_t lastStaIp = 0;    // 最近一次连上路由器拿到的 IP（配网/断网时页面仍可显示）
 
@@ -321,10 +322,18 @@ static IPAddress u32ToIp(uint32_t v)
   return IPAddress((uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v);
 }
 
+// 判断一个包是不是本机自己发出来的回声：必须「来源 IP 就是本机 IP」才算。
+// 不能只看 ID（v1.48）：两台板的编号万一撞车（旧版本随机值重复、廉价模组 MAC 重复），
+// 只看 ID 会把对方所有包当成自己的回声丢掉——表里明明有 IP 和 MAC，却永远互不认。
+static bool isSelfEcho(const IPAddress &srcIp, uint16_t srcId)
+{
+  return srcId == myId && ipToU32(srcIp) != 0 && ipToU32(srcIp) == ipToU32(WiFi.localIP());
+}
+
 // 记录/刷新一个对端。只在 netTask 里调用，网页读取时用同一把锁。
 static bool peerTouch(const IPAddress &ip, uint16_t id)
 {
-  if (id == 0 || id == myId || ipToU32(ip) == 0) return false;
+  if (id == 0 || isSelfEcho(ip, id) || ipToU32(ip) == 0) return false;
   bool isNew = false;
   portENTER_CRITICAL(&peerMux);
   int slot = -1, freeSlot = -1, oldest = 0;
@@ -348,6 +357,7 @@ static bool peerTouch(const IPAddress &ip, uint16_t id)
     memset(peers[slot].mac, 0, sizeof(peers[slot].mac));
     peers[slot].paired = false;
   }
+  uint16_t prevId = isNew ? 0 : peers[slot].id;
   peers[slot].ip = ip;
   peers[slot].id = id;
   peers[slot].lastSeenMs = millis();
@@ -356,6 +366,10 @@ static bool peerTouch(const IPAddress &ip, uint16_t id)
   if (isNew) {
     peersDirty = true;
     Serial.printf("发现对端 %04X，IP=%s\n", (unsigned)id, ip.toString().c_str());
+  } else if (prevId && prevId != id) {
+    // 对方重启后编号变了：同一 IP 直接按 IP 认回来，不影响通讯，只在串口留个证据
+    Serial.printf("对端编号变化：%s 由 %04X 变成 %04X（按 IP 认回，通讯不受影响）\n",
+                  ip.toString().c_str(), (unsigned)prevId, (unsigned)id);
   }
   return isNew;
 }
@@ -492,7 +506,7 @@ static void applyPairedArp()
 // 配对一个对端：写入对端表 + 写死静态 ARP。由 BLE 扫描回调（BT 任务）调用。
 static void peerAddPaired(uint16_t id, const IPAddress &ip, const uint8_t *mac)
 {
-  if (id == 0 || id == myId || ipToU32(ip) == 0) return;
+  if (id == 0 || isSelfEcho(ip, id) || ipToU32(ip) == 0) return;
   bool isNew = false, macNew = false;
   portENTER_CRITICAL(&peerMux);
   int slot = -1, freeSlot = -1, oldest = 0;
@@ -559,7 +573,10 @@ static void pairHandleAdv(const uint8_t *d, size_t n)
                   (unsigned)pkt.id, (unsigned)pkt.channel, (unsigned)channel);
     return;
   }
-  if (pkt.id == myId) return;
+  // 自己广播回来的：按 MAC 认，不能只看编号（两台板编号撞车时也得能配上）
+  uint8_t mymac[6] = {0};
+  WiFi.macAddress(mymac);
+  if (pkt.id == myId && memcmp(pkt.mac, mymac, 6) == 0) return;
   peerAddPaired(pkt.id, u32ToIp(pkt.ip), pkt.mac);
 }
 
@@ -1414,7 +1431,7 @@ void netTask(void *arg)
             rxPkt.magic == AUDIO_MAGIC &&
             rxPkt.version == AUDIO_VERSION &&
             rxPkt.channel == channel &&
-            rxPkt.srcId != myId) {
+            !isSelfEcho(udp.remoteIP(), rxPkt.srcId)) {
           g_peerSeenMs = millis();
           lastPeerAudioMs = millis();
           lastSpeakerId = rxPkt.srcId;
@@ -1489,7 +1506,7 @@ void netTask(void *arg)
             }
           } else if (hn >= (int)sizeof(HelloPacket) &&
                      hello.channel == channel &&
-                     hello.srcId != myId) {
+                     !isSelfEcho(udp.remoteIP(), hello.srcId)) {
             g_peerSeenMs = millis();
             // 新对端：立刻回一条心跳，让对方马上知道本机，不用等 2 秒周期
             if (peerTouch(udp.remoteIP(), hello.srcId)) {
@@ -1860,6 +1877,21 @@ setInterval(loadPeersPage, 3000);
 
 /* ========================= 配网存储 ========================= */
 
+// 由 WiFi MAC 派生的稳定 ID（FNV-1a 折叠成 16 位）。
+// esp_read_mac 直接读 eFuse，不需要先初始化 WiFi，开机早期（loadConfig）就能调用。
+static uint16_t idFromMac()
+{
+  uint8_t mac[6] = {0};
+  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+    uint64_t e = ESP.getEfuseMac();
+    for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(e >> (8 * (5 - i)));
+  }
+  uint32_t h = 2166136261UL;
+  for (int i = 0; i < 6; i++) { h ^= mac[i]; h *= 16777619UL; }
+  uint16_t v = (uint16_t)(h ^ (h >> 16));
+  return v ? v : 1;
+}
+
 void loadConfig()
 {
   channel = prefs.getUChar("ch", 1);
@@ -1875,15 +1907,15 @@ void loadConfig()
     prefs.putUChar("retry", cfgWifiRetry);
     prefs.putBool("retryMigrated", true);
   }
-  // 本机 ID：首次开机随机生成并写入 Flash。不用 MAC——部分廉价模组出厂 MAC 重复，
-  // 两块板 ID 相同时会把对方当成自己的回声全部丢弃，结果就是互相听不到。
+  // 本机 ID：优先用 Flash 里存的值；Flash 里没有（首次开机、NVS 损坏/被清）时按 WiFi MAC 派生。
+  // 原来这里用 esp_random()，有两个坑：①它在 WiFi/蓝牙初始化之前调用，早期随机源很弱，
+  // 同批板子有拿到相同值的风险；②NVS 一丢编号就换成新的，对端表里按编号记的条目全部对不上。
+  // MAC 是烧在 eFuse 里的、永远不变，所以断电、掉配置、NVS 损坏后本机 ID 依然一样。
   myId = prefs.getUShort("myid", 0);
   if (myId == 0) {
-    uint32_t r = esp_random();
-    myId = (uint16_t)(r ^ (r >> 16));
-    if (myId == 0) myId = 1;
+    myId = idFromMac();
     prefs.putUShort("myid", myId);
-    Serial.printf("生成新本机ID %04X\n", (unsigned)myId);
+    Serial.printf("生成新本机ID %04X（由 MAC 派生，之后不会再变）\n", (unsigned)myId);
   }
   Serial.printf("配置：频道=%u 本机ID=%04X ssid=%s retry=%u\n",
                 channel, (unsigned)myId, cfgSSID.c_str(), cfgWifiRetry);
