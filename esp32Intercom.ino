@@ -1,10 +1,13 @@
 /*
   esp32Intercom —— ESP32 局域网半双工对讲机
-  当前版本：v1.48   （2026-12-16）本机 ID 不再随机重生：NVS 里没有时按 WiFi MAC 派生，断电/掉配置后
-        ID 也保持不变；且不再"ID 相同就一律当自己的回声丢弃"（改按来源 IP 判断），
-        两台板 ID 万一撞车也能正常互认。串口新增「对端编号变化」提示。
-        v1.47 修复开机反复崩溃 + 配网白屏：堆过低时跳过 ping；进配网模式释放蓝牙腾出堆。
-        v1.46：配网页改由 send_P 直接从 Flash 发送，不复制成堆 String。
+  当前版本：v1.50   （2026-12-21）改善通话偶发断断续续：
+        接收队列（rxStream）真正当抖动缓冲用——一段语音先攒 3 帧（60ms）再出声，
+        欠载先重复上一帧掩盖、下批数据到了重新预充再连续播，积压超 10 帧丢最旧帧封顶延迟；
+        接收缓冲容量 8 帧→12 帧。另给串口加 1KB 发送缓冲，避免每 5/10 秒的串口日志
+        把 netTask 卡住十几毫秒造成周期性掉字。
+        v1.49 修复静态 ARP 地址字节序写反（ipToU32 手工大端 vs lwIP 要的 (uint32_t)IPAddress），
+        之前静态 ARP 全写在反转后的假 IP 上，重启后只能靠广播 ARP 碰运气；不再定时撤回静态 ARP。
+        v1.48 本机 ID 不再随机重生（NVS 没有时按 MAC 派生）；回声按来源 IP 判断。
         （改版本号时此处与下方 FW_VERSION 一起改；这里只保留最近 3 条记录）
 
   硬件：
@@ -59,7 +62,7 @@
 #include <BLEAdvertising.h>
 #include <BLEScan.h>
 
-#define FW_VERSION "v1.48"
+#define FW_VERSION "v1.50"
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #include "driver/i2s_std.h"
@@ -112,8 +115,14 @@ struct PeerEntry {
 #define AUDIO_PORT          5005
 #define AUDIO_MAGIC         0x4349   // 'I' 'C'
 #define AUDIO_VERSION       2        // v2.2 起：包内带频道号 + 发送方 ID（一对多）
-#define AUDIO_QUEUE_FRAMES  8        // 抖动缓冲：8 帧 = 160ms，抗网络抖动（容量不影响常态延时）
+#define AUDIO_QUEUE_FRAMES  8        // 麦克风→网络发送队列：8 帧 = 160ms
 #define AUDIO_PLAY_GAIN     1        // 播放增益倍数：音量已在麦克风端 >>11 放大，这里保持 1
+// v1.50 接收端抖动缓冲（原来的 8 帧队列其实一直没当缓冲用：一收到就立刻播，缓冲常年是空的）：
+#define AUDIO_RX_FRAMES     12       // 网络→喇叭缓冲容量：12 帧 = 240ms（不超过 SPK_MAX_FRAMES+余量）
+#define SPK_PREFILL_FRAMES  3        // 每段语音开始播放前先攒 3 帧（60ms）再出声，吸收 WiFi 重传抖动
+#define SPK_PREFILL_MAX_MS  45       // 攒不够时最多等 45ms 也开始播（防止只来单帧时一直不出声）
+#define SPK_MAX_FRAMES      10       // 缓冲最多留 10 帧（200ms），再多就丢最旧帧，延迟不会越积越大
+#define SPK_REPEAT_MS       100      // 短暂丢包时重复上一帧的上限（原 80ms）
 
 // peerSnapshot 前向声明：arpRefresh 定义在它之前，需要提前声明
 static uint8_t peerSnapshot(PeerEntry *out, bool onlyFresh);
@@ -146,8 +155,11 @@ void arpRefresh() {
   PeerEntry snap[MAX_PEERS];
   uint8_t n = peerSnapshot(snap, false);
   for (uint8_t i = 0; i < n; i++) {
-    uint32_t tip = ipToU32(snap[i].ip);
-    if (tip == 0 || tip == ipToU32(me)) continue;
+    // 注意字节序：lwIP 的 ip4_addr_t.addr 存的是"网络字节序落在内存里的原值"，
+    // 在 ESP32（小端）上等于 (uint32_t)IPAddress，不是 ipToU32() 手工拼的大端数。
+    // 用错会把 192.168.1.50 变成 50.1.168.192 去 ping/写 ARP，等于完全没生效（v1.49 修复）。
+    uint32_t tip = (uint32_t)snap[i].ip;
+    if (tip == 0 || tip == (uint32_t)me) continue;
     esp_ping_config_t pc = ESP_PING_DEFAULT_CONFIG();
     pc.count = 1; pc.interval_ms = 10; pc.timeout_ms = 150;
     pc.target_addr.type = IPADDR_TYPE_V4;
@@ -460,7 +472,11 @@ static bool  pairTaskUp  = false;                 // 扫描任务是否已创建
 static void arpAddStatic(const IPAddress &ip, const uint8_t *mac)
 {
   struct netif *nif = netif_default;
-  uint32_t v = ipToU32(ip);
+  // v1.49：这里原来用 ipToU32()（手工大端）填 ip4_addr_t.addr，在 ESP32 小端上地址被反转
+  // （192.168.1.50 写成 50.1.168.192），静态 ARP 永远匹配不到真正的对端 IP，
+  // 上电后单播全靠广播 ARP 碰运气 → 表现就是几分钟到几十分钟才认出对端。
+  // lwIP 要的是 (uint32_t)IPAddress（与 arpResolved 里一致）。
+  uint32_t v = (uint32_t)ip;
   if (!nif || !mac || v == 0 || v == 0xFFFFFFFFUL) return;
 #if ETHARP_SUPPORT_STATIC_ENTRIES
   ip4_addr_t target;
@@ -481,24 +497,16 @@ static void arpAddStatic(const IPAddress &ip, const uint8_t *mac)
 static void arpDelStatic(const IPAddress &ip);   // 定义在下面，先声明
 
 // 把对端表里所有已知 MAC 重新写成静态 ARP，开机/重连后不用再配对。
-// 但"曾经收到过、现在已静默超过 2 分钟"的对端一律不写，并把旧静态项撤掉：
-// 静态 ARP 永不过期，一旦它指向的是对端换 IP 前的旧地址（或旧 MAC），本机会一直把包
-// 发进黑洞——这正是「列表里明明有 IP 和 MAC，却怎么都连不上」的典型原因。
+// v1.49：不再按"静默超时"撤回静态项。这台路由器不转发客户端之间的 ARP 广播，
+// 静态项是上电后能直接单播的唯一依据；撤掉后只能等广播碰巧通过，表现就是
+// "对端明明在线、IP 也没变，却要等几分钟甚至几十分钟才认出来"。
 static void applyPairedArp()
 {
   PeerEntry snap[MAX_PEERS];
   uint8_t n = peerSnapshot(snap, false);
-  uint32_t now = millis();
   for (uint8_t i = 0; i < n; i++) {
     if (!(snap[i].mac[0] | snap[i].mac[1] | snap[i].mac[2] |
           snap[i].mac[3] | snap[i].mac[4] | snap[i].mac[5])) continue;
-    // 上电头 5 分钟仍没收到过它的包，同样视为可疑（静态项可能是配对那天的旧地址）
-    bool silent = snap[i].lastSeenMs ? ((now - snap[i].lastSeenMs) > 120000UL)
-                                     : (now > 300000UL);
-    if (silent) {
-      arpDelStatic(snap[i].ip);   // 撤掉可疑静态项，交回动态 ARP 重新解析
-      continue;
-    }
     arpAddStatic(snap[i].ip, snap[i].mac);
   }
 }
@@ -830,7 +838,8 @@ static String macToString(const uint8_t *mac)
 
 static void arpDelStatic(const IPAddress &ip)
 {
-  uint32_t v = ipToU32(ip);
+  // v1.49：同 arpAddStatic，必须用 (uint32_t)ip（lwIP 字节序），不能用 ipToU32()
+  uint32_t v = (uint32_t)ip;
   if (!netif_default || v == 0) return;
 #if ETHARP_SUPPORT_STATIC_ENTRIES
   ip4_addr_t target;
@@ -1179,13 +1188,19 @@ void micTask(void *arg)
 }
 
 // 喇叭：从接收队列取 20ms 音频，转成立体声送 MAX98357；无数据或自己正在说话时送静音。
+// v1.50 把接收队列真正当抖动缓冲用（不加音频副本，只是调整收发节奏）：
+//   ① 一段语音开始前先攒 SPK_PREFILL_FRAMES 帧（60ms）再出声，给 WiFi 重传/丢包留余量；
+//   ② 欠载时先重复上一帧掩盖，等下一批数据攒够再连续播，避免"响一下停一下"；
+//   ③ 积压超过 SPK_MAX_FRAMES 帧就丢最旧的帧，保证延迟不会越拖越大。
 void speakerTask(void *arg)
 {
   static int16_t stereo[AUDIO_FRAME_SAMPLES * 2];
   static int16_t lastFrame[AUDIO_FRAME_SAMPLES];
   static uint8_t frameBuf[AUDIO_FRAME_BYTES] __attribute__((aligned(4)));
-  static size_t  frameFill = 0;
   static bool haveLast = false;
+  static bool streaming = false;       // 正在连续播放一段语音
+  static bool prefilling = false;      // 已收到首批帧，正在攒预充量
+  static uint32_t prefillStartMs = 0;
 
   for (;;) {
     if (!spkOk) {
@@ -1193,36 +1208,66 @@ void speakerTask(void *arg)
       continue;
     }
 
-    // 必须累积到完整一帧再播放：StreamBuffer 是字节流，
-    // 只取半帧并丢弃会让后续所有帧永久错位，表现为持续杂音。
-    size_t n = xStreamBufferReceive(rxStream, frameBuf + frameFill,
-                                    AUDIO_FRAME_BYTES - frameFill,
-                                    pdMS_TO_TICKS(AUDIO_FRAME_MS));
-    frameFill += n;
-
     const int16_t *src = nullptr;
-    if (frameFill >= AUDIO_FRAME_BYTES) {
-      frameFill = 0;
-      const int16_t *mono = (const int16_t *)frameBuf;
-      // #region debug-point C:speaker-read
-      dbgSpkReadCount++;
-      // #endregion
-      if (!pttActive) {
-        memcpy(lastFrame, mono, sizeof(lastFrame));
-        haveLast = true;
-        src = lastFrame;
-        // #region debug-point C:speaker-play
-        dbgSpkPlayCount++;
-        // #endregion
+    uint32_t now = millis();
+
+    if (pttActive) {
+      // 自己正在说话：丢弃接收帧，不播放（半双工）
+      streaming = false;
+      prefilling = false;
+      while (xStreamBufferBytesAvailable(rxStream) >= AUDIO_FRAME_BYTES) {
+        if (xStreamBufferReceive(rxStream, frameBuf, AUDIO_FRAME_BYTES, 0) != AUDIO_FRAME_BYTES) break;
       }
-    } else if (!pttActive && haveLast && (millis() - lastRxMs) < 80) {
-      // 短暂丢包：重复上一帧做掩盖，避免补静音带来的“信号不好”咔哒声
-      src = lastFrame;
-      // #region debug-point C:speaker-repeat
-      dbgSpkRepeatCount++;
-      // #endregion
-    } else if (millis() - lastRxMs >= 300) {
-      haveLast = false;   // 传输已结束，不再重复
+    } else {
+      size_t availBytes = xStreamBufferBytesAvailable(rxStream);
+      // 积压过多时先丢最旧的整帧，给延迟封顶
+      while (availBytes > (size_t)SPK_MAX_FRAMES * AUDIO_FRAME_BYTES) {
+        if (xStreamBufferReceive(rxStream, frameBuf, AUDIO_FRAME_BYTES, 0) != AUDIO_FRAME_BYTES) break;
+        availBytes = xStreamBufferBytesAvailable(rxStream);
+      }
+
+      if (!streaming) {
+        if (availBytes >= AUDIO_FRAME_BYTES) {
+          if (!prefilling) {
+            prefilling = true;
+            prefillStartMs = now;
+          }
+          if (availBytes >= (size_t)SPK_PREFILL_FRAMES * AUDIO_FRAME_BYTES ||
+              (now - prefillStartMs) >= SPK_PREFILL_MAX_MS) {
+            prefilling = false;
+            streaming = true;
+          }
+        } else {
+          prefilling = false;
+        }
+      }
+
+      if (streaming) {
+        if (availBytes >= AUDIO_FRAME_BYTES &&
+            xStreamBufferReceive(rxStream, frameBuf, AUDIO_FRAME_BYTES, 0) == AUDIO_FRAME_BYTES) {
+          memcpy(lastFrame, frameBuf, AUDIO_FRAME_BYTES);
+          haveLast = true;
+          src = lastFrame;
+          // #region debug-point C:speaker-read
+          dbgSpkReadCount++;
+          // #endregion
+          // #region debug-point C:speaker-play
+          dbgSpkPlayCount++;
+          // #endregion
+        } else {
+          streaming = false;   // 欠载：结束本段连续播放，下批数据到了重新预充再播
+        }
+      }
+
+      if (!src && haveLast && (now - lastRxMs) < SPK_REPEAT_MS) {
+        // 短暂丢包/正在预充：重复上一帧做掩盖，避免立刻掉成静音产生"信号不好"的咔哒声
+        src = lastFrame;
+        // #region debug-point C:speaker-repeat
+        dbgSpkRepeatCount++;
+        // #endregion
+      } else if (!src && (now - lastRxMs) >= 300) {
+        haveLast = false;   // 传输已结束，不再重复
+      }
     }
 
     if (src) {
@@ -1396,7 +1441,7 @@ void netTask(void *arg)
           if (!silent) continue;
           lastSilentHint = millis();
           Serial.printf("对端 %04X(%s) 已静默 %lu 秒：①双方频道是否相同（本机 CH%u）"
-                        "②对端是否换了 IP（DHCP 换 IP 必须重新配对）③可疑静态 ARP 已撤回、改用动态 ARP\n",
+                        "②对端是否换了 IP（DHCP 换 IP 必须重新配对）③若对端换过网卡/重刷过，请删掉该对端后重新双键配对\n",
                         (unsigned)known[i].id, known[i].ip.toString().c_str(),
                         known[i].lastSeenMs ? (unsigned long)((millis() - known[i].lastSeenMs) / 1000) : 99999ul,
                         (unsigned)channel);
@@ -2658,6 +2703,10 @@ void updateLed()
 
 void setup()
 {
+  // v1.50：给串口发送挂环形缓冲（1KB，省堆）。默认没有 TX 缓冲，Serial.printf 会按 115200
+  // 波特率逐字节阻塞；每 10 秒摘要/每 5 秒状态打印会把负责收发语音的 netTask 卡住十几毫秒，
+  // 通话时表现为时不时断一下。缓冲放在 begin() 之前才有效。
+  Serial.setTxBufferSize(1024);
   Serial.begin(115200);
   delay(200);
   Serial.println("----------------------------------------");
@@ -2684,7 +2733,7 @@ void setup()
   }
 
   txStream = xStreamBufferCreate(AUDIO_FRAME_BYTES * AUDIO_QUEUE_FRAMES, AUDIO_FRAME_BYTES);
-  rxStream = xStreamBufferCreate(AUDIO_FRAME_BYTES * AUDIO_QUEUE_FRAMES, AUDIO_FRAME_BYTES);
+  rxStream = xStreamBufferCreate(AUDIO_FRAME_BYTES * AUDIO_RX_FRAMES, AUDIO_FRAME_BYTES);
   if (!txStream || !rxStream) {
     Serial.println("音频队列创建失败");
   }
